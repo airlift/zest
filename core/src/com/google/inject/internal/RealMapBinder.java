@@ -795,9 +795,12 @@ public final class RealMapBinder<K, V>
         @Override
         protected void doInitialize(InjectorImpl injector, Errors errors)
         {
-            ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder = ImmutableMap.builder();
-            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
-            for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
+            ImmutableMap<K, Binding<V>> mapBindings = bindingSelection.getMapBindings();
+            ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder =
+                    ImmutableMap.builderWithExpectedSize(mapBindings.size());
+            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
+                    ImmutableSet.builderWithExpectedSize(mapBindings.size());
+            for (Map.Entry<K, Binding<V>> entry : mapBindings.entrySet()) {
                 mapOfProvidersBuilder.put(entry.getKey(), entry.getValue().getProvider());
                 dependenciesBuilder.add(Dependency.get(getKeyOfProvider(entry.getValue().getKey())));
             }
@@ -859,7 +862,8 @@ public final class RealMapBinder<K, V>
             @SuppressWarnings("unchecked")
             K[] keysArray = (K[]) new Object[bindingSelection.getMapBindings().size()];
             keys = keysArray;
-            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
+            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
+                    ImmutableSet.builderWithExpectedSize(bindingSelection.getMapBindings().size());
             int i = 0;
             for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
                 dependenciesBuilder.add(Dependency.get(entry.getValue().getKey()));
@@ -890,7 +894,8 @@ public final class RealMapBinder<K, V>
                 return ImmutableMap.of();
             }
 
-            ImmutableMap.Builder<K, V> resultBuilder = ImmutableMap.builder();
+            ImmutableMap.Builder<K, V> resultBuilder =
+                    ImmutableMap.builderWithExpectedSize(localInjectors.length);
             K[] localKeys = keys;
             for (int i = 0; i < localInjectors.length; i++) {
                 SingleParameterInjector<V> injector = localInjectors[i];
@@ -1218,11 +1223,12 @@ public final class RealMapBinder<K, V>
             protected void doInitialize(InjectorImpl injector, Errors errors)
             {
                 ImmutableMap.Builder<K, Set<Provider<V>>> multimapOfProvidersBuilder =
-                        ImmutableMap.builder();
+                        ImmutableMap.builderWithExpectedSize(bindingSelection.getMultimapBindings().size());
                 ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
                 for (Map.Entry<K, Set<Binding<V>>> entry :
                         bindingSelection.getMultimapBindings().entrySet()) {
-                    ImmutableSet.Builder<Provider<V>> providersBuilder = ImmutableSet.builder();
+                    ImmutableSet.Builder<Provider<V>> providersBuilder =
+                            ImmutableSet.builderWithExpectedSize(entry.getValue().size());
                     for (Binding<V> binding : entry.getValue()) {
                         providersBuilder.add(binding.getProvider());
                         dependenciesBuilder.add(Dependency.get(getKeyOfProvider(binding.getKey())));
@@ -1340,7 +1346,8 @@ public final class RealMapBinder<K, V>
                         ImmutableMap.builderWithExpectedSize(perKeyDatas.length);
 
                 for (PerKeyData<K, V> perKeyData : perKeyDatas) {
-                    ImmutableSet.Builder<V> bindingsBuilder = ImmutableSet.builder();
+                    ImmutableSet.Builder<V> bindingsBuilder =
+                            ImmutableSet.builderWithExpectedSize(perKeyData.injectors().length);
                     SingleParameterInjector<V>[] injectors = perKeyData.injectors();
                     for (int i = 0; i < injectors.length; i++) {
                         SingleParameterInjector<V> injector = injectors[i];
