@@ -29,6 +29,7 @@ import static com.google.inject.Asserts.assertEqualsBothWays;
 import static com.google.inject.Asserts.assertNotSerializable;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.fail;
 
 /**
@@ -36,6 +37,13 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 public class TypeLiteralTest
 {
+    @Test
+    public void testRawClassLiteralIsSharedAcrossOverloads()
+    {
+        Type type = String.class;
+        assertSame(TypeLiteral.get(String.class), TypeLiteral.get(type));
+    }
+
     @Test
     public void testWithParameterizedType()
     {
