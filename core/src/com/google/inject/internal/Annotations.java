@@ -18,9 +18,6 @@ package com.google.inject.internal;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Joiner.MapJoiner;
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.CacheLoader;
-import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.inject.BindingAnnotation;
@@ -93,29 +90,26 @@ public class Annotations
         return SHAPES.get(annotationType) == AnnotationShape.ALL_DEFAULT_METHODS;
     }
 
-    private static final LoadingCache<Class<? extends Annotation>, Annotation> cache =
-            CacheBuilder.newBuilder()
-                    .weakKeys()
-                    .build(
-                            new CacheLoader<Class<? extends Annotation>, Annotation>()
-                            {
-                                @Override
-                                public Annotation load(Class<? extends Annotation> input)
-                                {
-                                    return generateAnnotationImpl(input);
-                                }
-                            });
+    // The generated proxy references its annotation class, so cache it on that class.
+    private static final ClassValue<Annotation> GENERATED_ANNOTATIONS =
+            new ClassValue<>()
+            {
+                @Override
+                protected Annotation computeValue(Class<?> type)
+                {
+                    return generateAnnotationImpl(type.asSubclass(Annotation.class));
+                }
+            };
 
     /**
      * Generates an Annotation for the annotation class. Requires that the annotation is all
      * optionals.
      */
-    @SuppressWarnings("unchecked") // Safe because generateAnnotationImpl returns T for Class<T>
     public static <T extends Annotation> T generateAnnotation(Class<T> annotationType)
     {
         checkState(
                 isAllDefaultMethods(annotationType), "%s is not all default methods", annotationType);
-        return (T) cache.getUnchecked(annotationType);
+        return annotationType.cast(GENERATED_ANNOTATIONS.get(annotationType));
     }
 
     private static <T extends Annotation> T generateAnnotationImpl(final Class<T> annotationType)
