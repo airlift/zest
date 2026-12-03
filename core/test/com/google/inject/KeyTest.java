@@ -23,6 +23,7 @@ import com.google.inject.util.Types;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.annotation.Annotation;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.Target;
@@ -40,6 +41,7 @@ import static com.google.inject.Asserts.assertContains;
 import static com.google.inject.Asserts.assertEqualsBothWays;
 import static com.google.inject.Asserts.assertNotSerializable;
 import static com.google.inject.Asserts.awaitClear;
+import static com.google.inject.Asserts.copyClass;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -347,6 +349,19 @@ public class KeyTest
         Key<?> someDefaults = Key.get(Foo.class, SomeDefaults.class);
         assertNull(someDefaults.getAnnotation());
         assertEquals(SomeDefaults.class, someDefaults.getAnnotationType());
+    }
+
+    @Test
+    public void testGeneratedAnnotationDoesNotRetainClassLoader()
+    {
+        awaitClear(createKeyWithIsolatedAnnotation());
+    }
+
+    private static WeakReference<ClassLoader> createKeyWithIsolatedAnnotation()
+    {
+        Class<? extends Annotation> qualifier = copyClass(AllDefaults.class).asSubclass(Annotation.class);
+        assertEquals(qualifier, Key.get(String.class, qualifier).getAnnotation().annotationType());
+        return new WeakReference<>(qualifier.getClassLoader());
     }
 
     @Retention(RUNTIME)
