@@ -161,7 +161,7 @@ public class TypeLiteral<T>
      */
     public static TypeLiteral<?> get(Type type)
     {
-        return new TypeLiteral<Object>(type);
+        return type instanceof Class<?> rawType ? get(rawType) : new TypeLiteral<>(type);
     }
 
     /**

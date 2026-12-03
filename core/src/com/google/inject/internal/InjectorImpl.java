@@ -1306,11 +1306,13 @@ final class InjectorImpl
     @Override
     public <T> Provider<T> getProvider(final Key<T> key)
     {
-        requireNonNull(key, "key");
+        BindingImpl<T> explicitBinding = bindingData.getExplicitBinding(requireNonNull(key, "key"));
+        if (explicitBinding != null) {
+            return explicitBinding.getProvider();
+        }
         Errors errors = new Errors(key);
         try {
-            // Access off the BindingImpl to leverage the cached provider.
-            Provider<T> result = getBindingOrThrow(key, errors, JitLimitation.NO_JIT).getProvider();
+            Provider<T> result = getJustInTimeBinding(key, errors, JitLimitation.NO_JIT).getProvider();
             errors.throwIfNewErrors(0);
             return result;
         }
