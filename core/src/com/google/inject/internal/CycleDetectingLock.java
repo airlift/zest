@@ -5,8 +5,9 @@ import com.google.common.collect.ListMultimap;
 import com.google.common.collect.MultimapBuilder;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -84,10 +85,10 @@ interface CycleDetectingLock<ID>
     {
         /**
          * Registry of every thread's state, kept only for the assertion-gated invariant that an
-         * unlocked lock is owned by no thread. Weak keys, so entries vanish with their threads.
+         * unlocked lock is owned by no thread. Each live thread holds its state in THREAD_STATE.
          * Guarded by {@code CycleDetectingLockFactory.class}.
          */
-        private static final Map<Thread, ThreadState> allThreadStates = new WeakHashMap<>();
+        private static final Set<ThreadState> allThreadStates = Collections.newSetFromMap(new WeakHashMap<>());
 
         /**
          * Lock-graph state of the current thread. A ThreadLocal rather than a shared map: the cycle
@@ -100,7 +101,7 @@ interface CycleDetectingLock<ID>
                             ThreadState state = new ThreadState(Thread.currentThread());
                             if (ReentrantCycleDetectingLock.CHECK_INVARIANTS) {
                                 synchronized (CycleDetectingLockFactory.class) {
-                                    allThreadStates.put(state.thread, state);
+                                    allThreadStates.add(state);
                                 }
                             }
                             return state;
@@ -394,7 +395,7 @@ interface CycleDetectingLock<ID>
                     checkState(
                             lockReentranceCount == 0,
                             "Internal error: Reentrance count of a non locked lock is expect to be zero");
-                    for (ThreadState state : allThreadStates.values()) {
+                    for (ThreadState state : allThreadStates) {
                         checkState(
                                 !state.owns(this),
                                 "Internal error: Non locked lock should not be owned by any thread");

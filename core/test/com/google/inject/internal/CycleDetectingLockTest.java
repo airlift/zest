@@ -7,6 +7,7 @@ import com.google.inject.internal.CycleDetectingLock.CycleDetectingLockFactory;
 import com.google.inject.internal.CycleDetectingLock.CycleDetectingLockFactory.ReentrantCycleDetectingLock;
 import org.junit.jupiter.api.Test;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -20,12 +21,29 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static com.google.common.truth.Truth.assertThat;
+import static com.google.inject.Asserts.awaitClear;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class CycleDetectingLockTest
 {
     static final long DEADLOCK_TIMEOUT_SECONDS = 1;
+
+    @Test
+    public void testTerminatedLockOwnerCanBeCollected()
+            throws Exception
+    {
+        CycleDetectingLock<String> lock = new CycleDetectingLockFactory<String>().create("lock");
+        WeakReference<Thread> worker;
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            worker = executor.submit(() -> {
+                assertTrue(lock.lockOrDetectPotentialLocksCycle().isEmpty());
+                lock.unlock();
+                return new WeakReference<>(Thread.currentThread());
+            }).get();
+        }
+        awaitClear(worker);
+    }
 
     /**
      * Verifies that graph of threads' dependencies is not static and is calculated in runtime using
