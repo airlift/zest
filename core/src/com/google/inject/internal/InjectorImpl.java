@@ -71,6 +71,7 @@ final class InjectorImpl
         implements Injector, Lookups
 {
     public static final TypeLiteral<String> STRING_TYPE = TypeLiteral.get(String.class);
+    private static final Key<String> STRING_KEY = Key.get(String.class);
 
     /**
      * Options that control how the injector behaves.
@@ -531,8 +532,12 @@ final class InjectorImpl
     private <T> BindingImpl<T> convertConstantStringBinding(Key<T> key, Errors errors)
             throws ErrorsException
     {
+        boolean annotated = key.getAnnotationType() != null;
+        if (!bindingData.hasConstantStringBinding(annotated)) {
+            return null;
+        }
         // Find a constant string binding.
-        Key<String> stringKey = key.ofType(STRING_TYPE);
+        Key<String> stringKey = annotated ? key.ofType(STRING_TYPE) : STRING_KEY;
         BindingImpl<String> stringBinding = bindingData.getExplicitBinding(stringKey);
         if (stringBinding == null || !stringBinding.isConstant()) {
             return null;

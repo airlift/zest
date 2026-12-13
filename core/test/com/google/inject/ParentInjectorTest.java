@@ -173,6 +173,24 @@ public class ParentInjectorTest
     }
 
     @Test
+    public void testParentConstantConvertedInChild()
+    {
+        Injector parent =
+                Guice.createInjector(
+                        (Module) binder -> binder.bindConstant().annotatedWith(Names.named("x")).to("hello"));
+        Injector child =
+                parent.createChildInjector(
+                        (Module)
+                                binder ->
+                                        binder.convertToTypes(
+                                                Matchers.only(TypeLiteral.get(ConvertedValue.class)),
+                                                (value, _) -> new ConvertedValue(value)));
+
+        ConvertedValue converted = child.getInstance(Key.get(ConvertedValue.class, Names.named("x")));
+        assertEquals("hello", converted.value);
+    }
+
+    @Test
     public void testTypeConvertersConflicting()
     {
         Injector parent = Guice.createInjector(bindListConverterModule);
@@ -406,6 +424,16 @@ public class ParentInjectorTest
     @MyScope
     static class F
             implements G {}
+
+    static final class ConvertedValue
+    {
+        final String value;
+
+        ConvertedValue(String value)
+        {
+            this.value = value;
+        }
+    }
 
     @ImplementedBy(F.class)
     interface G {}

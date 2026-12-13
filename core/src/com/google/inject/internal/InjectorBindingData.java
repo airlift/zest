@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ListMultimap;
+import com.google.common.collect.Multimaps;
 import com.google.inject.Binding;
 import com.google.inject.Key;
 import com.google.inject.Scope;
@@ -74,9 +75,20 @@ class InjectorBindingData
     // indexing every binding. Benign race: concurrent first calls build identical immutable maps.
     private volatile ImmutableListMultimap<TypeLiteral<?>, Binding<?>> indexedExplicitBindings;
 
+    // Tracks whether any explicit constant String binding exists in this injector or its ancestors,
+    // split by annotated vs unannotated so convertConstantStringBinding can short-circuit in O(1)
+    // without allocating a Key<String> on every JIT binding creation.
+    private boolean hasUnannotatedConstantString;
+    private boolean hasAnnotatedConstantString;
+
     InjectorBindingData(Optional<InjectorBindingData> parent)
     {
         this.parent = parent;
+        if (parent.isPresent()) {
+            InjectorBindingData parentData = parent.orElseThrow();
+            this.hasUnannotatedConstantString = parentData.hasUnannotatedConstantString;
+            this.hasAnnotatedConstantString = parentData.hasAnnotatedConstantString;
+        }
     }
 
     public Optional<InjectorBindingData> parent()
@@ -102,6 +114,19 @@ class InjectorBindingData
     public void putBinding(Key<?> key, BindingImpl<?> binding)
     {
         explicitBindingsMutable.put(key, binding);
+        if (binding.isConstant() && key.getTypeLiteral().getRawType() == String.class) {
+            if (key.getAnnotationType() == null) {
+                hasUnannotatedConstantString = true;
+            }
+            else {
+                hasAnnotatedConstantString = true;
+            }
+        }
+    }
+
+    public boolean hasConstantStringBinding(boolean annotated)
+    {
+        return annotated ? hasAnnotatedConstantString : hasUnannotatedConstantString;
     }
 
     public void putProviderLookup(ProviderLookup<?> lookup)
@@ -271,12 +296,9 @@ class InjectorBindingData
     {
         ImmutableListMultimap<TypeLiteral<?>, Binding<?>> index = indexedExplicitBindings;
         if (index == null) {
-            ImmutableListMultimap.Builder<TypeLiteral<?>, Binding<?>> builder =
-                    ImmutableListMultimap.builder();
-            for (Binding<?> binding : getExplicitBindingsThisLevel().values()) {
-                builder.put(binding.getKey().getTypeLiteral(), binding);
-            }
-            index = builder.build();
+            index =
+                    Multimaps.index(
+                            explicitBindingsMutable.values(), binding -> binding.getKey().getTypeLiteral());
             indexedExplicitBindings = index;
         }
         return index;
