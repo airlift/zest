@@ -12,7 +12,6 @@ import com.google.inject.internal.GuiceInternal;
 
 import java.lang.annotation.Annotation;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 import java.util.Deque;
 import java.util.Formatter;
 import java.util.HashMap;
@@ -202,7 +201,7 @@ public final class BindingSourceRestriction
         ImmutableSet.Builder<Class<? extends Annotation>> permitsBuilder = ImmutableSet.builder();
         permitsBuilder.addAll(elementSource.moduleSource.getPermitMap().getPermits(elementSource));
         if (elementSource.scanner != null) {
-            getPermits(elementSource.scanner.getClass()).forEach(permitsBuilder::add);
+            permitsBuilder.addAll(getPermits(elementSource.scanner.getClass()));
         }
         if (elementSource.getOriginalElementSource() != null
                 && elementSource.trustedOriginalElementSource) {
@@ -365,18 +364,15 @@ public final class BindingSourceRestriction
          */
         void pushModule(Class<?> module, ModuleSource moduleSource)
         {
-            List<Class<? extends Annotation>> newModulePermits =
-                    getPermits(module)
-                            .filter(permit -> !currentModulePermits.contains(permit))
-                            .collect(toList());
             // Save the parent module's permits so that they can be restored when the Binder exits this
             // new (child) module's configure method.
             modulePermitsStack.push(currentModulePermits);
-            if (!newModulePermits.isEmpty()) {
+            ImmutableSet<Class<? extends Annotation>> modulePermitAnnotations = getPermits(module);
+            if (!modulePermitAnnotations.isEmpty()) {
                 currentModulePermits =
                         ImmutableSet.<Class<? extends Annotation>>builder()
                                 .addAll(currentModulePermits)
-                                .addAll(newModulePermits)
+                                .addAll(modulePermitAnnotations)
                                 .build();
             }
             modulePermits.put(moduleSource, currentModulePermits);
@@ -407,20 +403,38 @@ public final class BindingSourceRestriction
         }
     }
 
-    private static Stream<Class<? extends Annotation>> getPermits(Class<?> clazz)
+    /**
+     * Permit annotations on a class are immutable class metadata, and almost no module carries any.
+     * Caching them per class avoids reflection and stream pipelines on every module installation.
+     */
+    private static final ClassValue<ImmutableSet<Class<? extends Annotation>>> MODULE_PERMITS =
+            new ClassValue<>()
+            {
+                @Override
+                protected ImmutableSet<Class<? extends Annotation>> computeValue(Class<?> clazz)
+                {
+                    ImmutableSet.Builder<Class<? extends Annotation>> builder = ImmutableSet.builder();
+                    for (Annotation annotation : clazz.getAnnotations()) {
+                        Class<? extends Annotation> annotationType = annotation.annotationType();
+                        if (annotationType.isAnnotationPresent(RestrictedBindingSource.Permit.class)) {
+                            builder.add(annotationType);
+                        }
+                    }
+                    // Pick up annotations on anonymous classes (e.g. new @Bar Foo() { ... }):
+                    if (clazz.getAnnotatedSuperclass() != null) {
+                        for (Annotation annotation : clazz.getAnnotatedSuperclass().getAnnotations()) {
+                            Class<? extends Annotation> annotationType = annotation.annotationType();
+                            if (annotationType.isAnnotationPresent(RestrictedBindingSource.Permit.class)) {
+                                builder.add(annotationType);
+                            }
+                        }
+                    }
+                    return builder.build();
+                }
+            };
+
+    private static ImmutableSet<Class<? extends Annotation>> getPermits(Class<?> clazz)
     {
-        Stream<Annotation> annotations = Arrays.stream(clazz.getAnnotations());
-        // Pick up annotations on anonymous classes (e.g. new @Bar Foo() { ... }):
-        if (clazz.getAnnotatedSuperclass() != null) {
-            annotations =
-                    Stream.concat(
-                            annotations, Arrays.stream(clazz.getAnnotatedSuperclass().getAnnotations()));
-        }
-        @SuppressWarnings("unchecked") // force wildcard alignment
-        Stream<Class<? extends Annotation>> permits =
-        annotations
-                .<Class<? extends Annotation>>map(Annotation::annotationType)
-                .filter(a -> a.isAnnotationPresent(RestrictedBindingSource.Permit.class));
-        return permits;
+        return MODULE_PERMITS.get(clazz);
     }
 }
