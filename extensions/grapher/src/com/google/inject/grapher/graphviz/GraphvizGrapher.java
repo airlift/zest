@@ -50,6 +50,13 @@ import static java.util.stream.Collectors.joining;
 public class GraphvizGrapher
         extends AbstractInjectorGrapher
 {
+    private static final ImmutableList<ArrowType> ARROW_NORMAL_OPEN =
+            ImmutableList.of(ArrowType.NORMAL_OPEN);
+    private static final ImmutableList<ArrowType> ARROW_PROVIDER =
+            ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.NORMAL_OPEN);
+    private static final ImmutableList<ArrowType> ARROW_CONVERTED_CONSTANT =
+            ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.DOT_OPEN);
+
     private final Map<NodeId, GraphvizNode> nodes = new HashMap<>();
     private final List<GraphvizEdge> edges = new ArrayList<>();
     private final NameFactory nameFactory;
@@ -302,10 +309,6 @@ public class GraphvizGrapher
         GraphvizNode gnode = new GraphvizNode(nodeId);
         gnode.setStyle(NodeStyle.SOLID);
 
-        gnode.setHeaderBackgroundColor("#000000");
-        gnode.setHeaderTextColor("#ffffff");
-        gnode.setTitle(nameFactory.getClassName(nodeId.getKey()));
-
         gnode.addSubtitle(0, nameFactory.getSourceName(node.getSource()));
 
         gnode.setHeaderBackgroundColor("#aaaaaa");
@@ -330,7 +333,7 @@ public class GraphvizGrapher
         else {
             gedge.setTailPortId(portIdFactory.getPortId(fromPoint.getMember()));
         }
-        gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL));
+        gedge.setArrowHead(GraphvizEdge.ARROW_NORMAL);
         gedge.setTailCompassPoint(CompassPoint.EAST);
 
         edges.add(gedge);
@@ -342,9 +345,9 @@ public class GraphvizGrapher
         GraphvizEdge gedge = new GraphvizEdge(edge.getFromId(), edge.getToId());
         gedge.setStyle(EdgeStyle.DASHED);
         switch (edge.getType()) {
-            case NORMAL -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN));
-            case PROVIDER -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.NORMAL_OPEN));
-            case CONVERTED_CONSTANT -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.DOT_OPEN));
+            case NORMAL -> gedge.setArrowHead(ARROW_NORMAL_OPEN);
+            case PROVIDER -> gedge.setArrowHead(ARROW_PROVIDER);
+            case CONVERTED_CONSTANT -> gedge.setArrowHead(ARROW_CONVERTED_CONSTANT);
         }
 
         edges.add(gedge);

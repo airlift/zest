@@ -36,7 +36,7 @@ public class GraphvizNode
     private NodeShape shape = NodeShape.BOX;
 
     private String title = "";
-    private Map<Integer, String> subtitles = new TreeMap<>();
+    private Map<Integer, String> subtitles;
 
     private String headerTextColor = "#000000";
     private String headerBackgroundColor = "#ffffff";
@@ -46,7 +46,7 @@ public class GraphvizNode
     /**
      * {@link Map} from port ID to field title
      */
-    private Map<String, String> fields = new LinkedHashMap<>();
+    private Map<String, String> fields;
 
     /**
      * @since 4.0
@@ -96,11 +96,14 @@ public class GraphvizNode
 
     public List<String> getSubtitles()
     {
-        return ImmutableList.copyOf(subtitles.values());
+        return subtitles == null ? ImmutableList.of() : ImmutableList.copyOf(subtitles.values());
     }
 
     public void addSubtitle(int position, String subtitle)
     {
+        if (this.subtitles == null) {
+            this.subtitles = new TreeMap<>();
+        }
         this.subtitles.put(position, subtitle);
     }
 
@@ -126,12 +129,15 @@ public class GraphvizNode
 
     public void addField(String portId, String title)
     {
+        if (fields == null) {
+            fields = new LinkedHashMap<>();
+        }
         fields.put(portId, title);
     }
 
     public Map<String, String> getFields()
     {
-        return ImmutableMap.copyOf(fields);
+        return fields == null ? ImmutableMap.of() : ImmutableMap.copyOf(fields);
     }
 
     /**
