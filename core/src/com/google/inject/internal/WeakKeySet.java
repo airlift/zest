@@ -16,22 +16,20 @@
 
 package com.google.inject.internal;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
-import com.google.common.cache.RemovalCause;
-import com.google.common.cache.RemovalNotification;
 import com.google.common.collect.LinkedHashMultiset;
 import com.google.common.collect.Multiset;
 import com.google.inject.Key;
 import com.google.inject.internal.util.SourceProvider;
 
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-
-import static com.google.common.base.Preconditions.checkState;
+import java.util.WeakHashMap;
 
 /**
  * Minimal set that doesn't hold strong references to the contained keys.
@@ -43,46 +41,50 @@ final class WeakKeySet
     private Map<Key<?>, Multiset<Object>> backingMap;
 
     /**
-     * This is already locked externally on add and getSources but we need it to handle clean up in
-     * the evictionCache's RemovalListener.
-     */
-    private final Object lock;
-
-    /**
      * Tracks child injector lifetimes and evicts banned keys/sources after the child injector is
      * garbage collected. Created on first use: only keys banned by a child injector land here, and
-     * a root injector with no children never bans any, yet paid for a full Guava cache per
-     * injector. Guarded by {@link #lock}, like the rest of the mutable state.
+     * a root injector with no children never bans any. Uses a plain ReferenceQueue rather than a
+     * Guava Cache because WeakKeySet is already guarded by the injector family's lock, so polling
+     * for GC'd children on the hot contains/getSources paths is a single volatile read.
      */
-    private Cache<InjectorBindingData, Set<KeyAndSource>> evictionCache;
+    private ReferenceQueue<InjectorBindingData> queue;
+    private WeakHashMap<InjectorBindingData, WeakEntry> stateToEntry;
+    private Set<WeakEntry> activeEntries;
 
-    private void cleanupOnRemoval(
-            RemovalNotification<InjectorBindingData, Set<KeyAndSource>> notification)
+    WeakKeySet(Object lock)
     {
-        checkState(RemovalCause.COLLECTED.equals(notification.getCause()));
+        // Callers guard all operations on WeakKeySet with lock.
+    }
 
-        // There may be multiple child injectors banning a certain key so only remove the source
-        // that's relevant.
-        synchronized (lock) {
-            for (KeyAndSource keyAndSource : notification.getValue()) {
-                Multiset<Object> set = backingMap.get(keyAndSource.key);
-                if (set != null) {
-                    set.remove(keyAndSource.source);
-                    if (set.isEmpty()) {
-                        backingMap.remove(keyAndSource.key);
+    private void drainQueue()
+    {
+        if (queue == null) {
+            return;
+        }
+        Reference<? extends InjectorBindingData> ref;
+        while ((ref = queue.poll()) != null) {
+            WeakEntry entry = (WeakEntry) ref;
+            if (activeEntries.remove(entry)) {
+                Set<KeyAndSource> keyAndSources = entry.keyAndSources;
+                entry.keyAndSources = null;
+                if (keyAndSources != null) {
+                    for (KeyAndSource keyAndSource : keyAndSources) {
+                        Multiset<Object> set = backingMap.get(keyAndSource.key);
+                        if (set != null) {
+                            set.remove(keyAndSource.source);
+                            if (set.isEmpty()) {
+                                backingMap.remove(keyAndSource.key);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    WeakKeySet(Object lock)
-    {
-        this.lock = lock;
-    }
-
     public void add(Key<?> key, InjectorBindingData state, Object source)
     {
+        drainQueue();
         if (backingMap == null) {
             backingMap = new HashMap<>();
         }
@@ -99,34 +101,43 @@ final class WeakKeySet
 
         // Avoid all the extra work if we can.
         if (state.parent().isPresent()) {
-            if (evictionCache == null) {
-                evictionCache =
-                        CacheBuilder.newBuilder().weakKeys().removalListener(this::cleanupOnRemoval).build();
+            if (queue == null) {
+                queue = new ReferenceQueue<>();
+                stateToEntry = new WeakHashMap<>();
+                activeEntries = new HashSet<>();
             }
-            Set<KeyAndSource> keyAndSources = evictionCache.getIfPresent(state);
-            if (keyAndSources == null) {
-                keyAndSources = new HashSet<>();
-                evictionCache.put(state, keyAndSources);
+            WeakEntry entry = stateToEntry.get(state);
+            if (entry == null) {
+                entry = new WeakEntry(state, queue);
+                stateToEntry.put(state, entry);
+                activeEntries.add(entry);
             }
-            keyAndSources.add(new KeyAndSource(key, source));
+            entry.keyAndSources.add(new KeyAndSource(key, source));
         }
     }
 
     public boolean contains(Key<?> key)
     {
-        if (evictionCache != null) {
-            evictionCache.cleanUp();
-        }
+        drainQueue();
         return backingMap != null && backingMap.containsKey(key);
     }
 
     public Set<Object> getSources(Key<?> key)
     {
-        if (evictionCache != null) {
-            evictionCache.cleanUp();
-        }
+        drainQueue();
         Multiset<Object> sources = (backingMap == null) ? null : backingMap.get(key);
         return (sources == null) ? null : sources.elementSet();
+    }
+
+    private static final class WeakEntry
+            extends WeakReference<InjectorBindingData>
+    {
+        Set<KeyAndSource> keyAndSources = new HashSet<>();
+
+        WeakEntry(InjectorBindingData referent, ReferenceQueue<InjectorBindingData> queue)
+        {
+            super(referent, queue);
+        }
     }
 
     private static final class KeyAndSource

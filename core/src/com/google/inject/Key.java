@@ -122,6 +122,13 @@ public class Key<T>
         this.hashCode = computeHashCode();
     }
 
+    private Key(Class<T> type, AnnotationStrategy annotationStrategy)
+    {
+        this.annotationStrategy = annotationStrategy;
+        this.typeLiteral = MoreTypes.canonicalizeForKey(TypeLiteral.get(type));
+        this.hashCode = computeHashCode();
+    }
+
     /**
      * Unsafe. Constructs a key from a manually specified type.
      */
@@ -216,11 +223,11 @@ public class Key<T>
         if (o == this) {
             return true;
         }
-        if (!(o instanceof Key<?>)) {
+        if (!(o instanceof Key<?> other)) {
             return false;
         }
-        Key<?> other = (Key<?>) o;
-        return annotationStrategy.equals(other.annotationStrategy)
+        return hashCode == other.hashCode
+                && annotationStrategy.equals(other.annotationStrategy)
                 && typeLiteral.equals(other.typeLiteral);
     }
 
@@ -502,10 +509,12 @@ public class Key<T>
             implements AnnotationStrategy
     {
         final Annotation annotation;
+        final Class<? extends Annotation> annotationType;
 
         AnnotationInstanceStrategy(Annotation annotation)
         {
             this.annotation = requireNonNull(annotation, "annotation");
+            this.annotationType = annotation.annotationType();
         }
 
         @Override
@@ -517,7 +526,7 @@ public class Key<T>
         @Override
         public AnnotationStrategy withoutAttributes()
         {
-            return new AnnotationTypeStrategy(getAnnotationType(), annotation);
+            return new AnnotationTypeStrategy(annotationType, annotation);
         }
 
         @Override
@@ -529,7 +538,7 @@ public class Key<T>
         @Override
         public Class<? extends Annotation> getAnnotationType()
         {
-            return annotation.annotationType();
+            return annotationType;
         }
 
         @Override

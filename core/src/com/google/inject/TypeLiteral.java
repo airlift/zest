@@ -150,7 +150,13 @@ public class TypeLiteral<T>
     @Override
     public final boolean equals(Object o)
     {
-        return o instanceof TypeLiteral<?> && MoreTypes.equals(type, ((TypeLiteral) o).type);
+        if (o == this) {
+            return true;
+        }
+        if (!(o instanceof TypeLiteral<?> other)) {
+            return false;
+        }
+        return hashCode == other.hashCode && MoreTypes.equals(type, other.type);
     }
 
     @Override
@@ -164,6 +170,9 @@ public class TypeLiteral<T>
      */
     public static TypeLiteral<?> get(Type type)
     {
+        if (type instanceof Class<?> clazz) {
+            return get(clazz);
+        }
         return new TypeLiteral<Object>(type);
     }
 

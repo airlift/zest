@@ -17,9 +17,7 @@
 package com.google.inject.internal;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ListMultimap;
 import com.google.inject.Binding;
 import com.google.inject.Key;
 import com.google.inject.Scope;
@@ -58,9 +56,8 @@ class InjectorBindingData
     private final Optional<InjectorBindingData> parent;
 
     // Must be a linked hashmap in order to preserve order of bindings in Modules.
-    private final Map<Key<?>, Binding<?>> explicitBindingsMutable = new LinkedHashMap<>();
-    private final Map<Key<?>, Binding<?>> explicitBindings =
-            Collections.unmodifiableMap(explicitBindingsMutable);
+    private final Map<Key<?>, Binding<?>> explicitBindingsMutable;
+    private final Map<Key<?>, Binding<?>> explicitBindings;
     private final Map<Class<? extends Annotation>, ScopeBinding> scopes = new HashMap<>();
     private final Set<ProviderLookup<?>> providerLookups = new LinkedHashSet<>();
     private final Set<StaticInjectionRequest> staticInjectionRequests = new LinkedHashSet<>();
@@ -74,11 +71,39 @@ class InjectorBindingData
     // only multibinders, the servlet pipelines, and the public findBindingsByType API consult it,
     // and all of them run after the explicit-binding set is final, so most injectors never pay for
     // indexing every binding. Benign race: concurrent first calls build identical immutable maps.
-    private volatile ImmutableListMultimap<TypeLiteral<?>, Binding<?>> indexedExplicitBindings;
+    // Values are unmodifiable Lists (List.of for the common single-binding case, avoiding per-key
+    // ArrayList + ImmutableList copies).
+    private volatile Map<TypeLiteral<?>, List<Binding<?>>> indexedExplicitBindings;
+
+    // Tracks whether any explicit constant String binding exists in this injector or its ancestors,
+    // split by annotated vs unannotated so convertConstantStringBinding can short-circuit in O(1)
+    // without allocating a Key<String> on every JIT binding creation.
+    private boolean hasUnannotatedConstantString;
+    private boolean hasAnnotatedConstantString;
+
+    private final int expectedExplicitBindings;
 
     InjectorBindingData(Optional<InjectorBindingData> parent)
     {
+        this(parent, 16);
+    }
+
+    InjectorBindingData(Optional<InjectorBindingData> parent, int expectedExplicitBindings)
+    {
         this.parent = parent;
+        this.expectedExplicitBindings = Math.max(16, expectedExplicitBindings);
+        this.explicitBindingsMutable = LinkedHashMap.newLinkedHashMap(this.expectedExplicitBindings);
+        this.explicitBindings = Collections.unmodifiableMap(explicitBindingsMutable);
+        if (parent.isPresent()) {
+            InjectorBindingData parentData = parent.orElseThrow();
+            this.hasUnannotatedConstantString = parentData.hasUnannotatedConstantString;
+            this.hasAnnotatedConstantString = parentData.hasAnnotatedConstantString;
+        }
+    }
+
+    int expectedExplicitBindings()
+    {
+        return expectedExplicitBindings;
     }
 
     public Optional<InjectorBindingData> parent()
@@ -104,6 +129,19 @@ class InjectorBindingData
     public void putBinding(Key<?> key, BindingImpl<?> binding)
     {
         explicitBindingsMutable.put(key, binding);
+        if (binding.isConstant() && key.getTypeLiteral().getRawType() == String.class) {
+            if (key.getAnnotationType() == null) {
+                hasUnannotatedConstantString = true;
+            }
+            else {
+                hasAnnotatedConstantString = true;
+            }
+        }
+    }
+
+    public boolean hasConstantStringBinding(boolean annotated)
+    {
+        return annotated ? hasAnnotatedConstantString : hasUnannotatedConstantString;
     }
 
     public void putProviderLookup(ProviderLookup<?> lookup)
@@ -269,18 +307,41 @@ class InjectorBindingData
         return builder.buildOrThrow();
     }
 
-    public ListMultimap<TypeLiteral<?>, Binding<?>> getIndexedExplicitBindings()
+    public List<Binding<?>> getExplicitBindingsByType(TypeLiteral<?> type)
     {
-        ImmutableListMultimap<TypeLiteral<?>, Binding<?>> index = indexedExplicitBindings;
+        Map<TypeLiteral<?>, List<Binding<?>>> index = indexedExplicitBindings;
         if (index == null) {
-            ImmutableListMultimap.Builder<TypeLiteral<?>, Binding<?>> builder =
-                    ImmutableListMultimap.builder();
-            for (Binding<?> binding : getExplicitBindingsThisLevel().values()) {
-                builder.put(binding.getKey().getTypeLiteral(), binding);
+            Collection<Binding<?>> bindings = explicitBindingsMutable.values();
+            Map<TypeLiteral<?>, List<Binding<?>>> map = HashMap.newHashMap(bindings.size());
+            boolean hasMulti = false;
+            for (Binding<?> binding : bindings) {
+                TypeLiteral<?> keyType = binding.getKey().getTypeLiteral();
+                List<Binding<?>> existing = map.get(keyType);
+                if (existing == null) {
+                    map.put(keyType, List.of(binding));
+                }
+                else if (existing instanceof ArrayList) {
+                    existing.add(binding);
+                }
+                else {
+                    List<Binding<?>> list = new ArrayList<>(4);
+                    list.add(existing.get(0));
+                    list.add(binding);
+                    map.put(keyType, list);
+                    hasMulti = true;
+                }
             }
-            index = builder.build();
+            if (hasMulti) {
+                for (Map.Entry<TypeLiteral<?>, List<Binding<?>>> entry : map.entrySet()) {
+                    if (entry.getValue() instanceof ArrayList) {
+                        entry.setValue(Collections.unmodifiableList(entry.getValue()));
+                    }
+                }
+            }
+            index = map;
             indexedExplicitBindings = index;
         }
-        return index;
+        List<Binding<?>> result = index.get(type);
+        return result == null ? List.of() : result;
     }
 }

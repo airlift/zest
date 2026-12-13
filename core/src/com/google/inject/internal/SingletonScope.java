@@ -173,11 +173,6 @@ public class SingletonScope
                 if (initialInstance == null) {
                     // instance is not initialized yet
 
-                    // first, store the current InternalContext in a map, so that if there is a circular
-                    // dependency error, we can use the InternalContext objects to create a complete
-                    // error message.
-                    // Handle injector being null, which can happen when users call Scoping.scope themselves
-                    final InternalContext context = injector == null ? null : injector.getLocalContext();
                     // acquire lock for current binding to initialize an instance
                     final ListMultimap<Thread, Key<?>> locksCycle =
                             creationLock.lockOrDetectPotentialLocksCycle();
@@ -225,6 +220,8 @@ public class SingletonScope
                         }
                     }
                     else {
+                        // Handle injector being null, which can happen when users call Scoping.scope themselves
+                        final InternalContext context = injector == null ? null : injector.getLocalContext();
                         if (context == null) {
                             throw new ProvisionException(
                                     ImmutableList.of(createCycleDependenciesMessage(locksCycle, null)));

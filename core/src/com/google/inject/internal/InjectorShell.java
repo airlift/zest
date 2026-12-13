@@ -147,13 +147,15 @@ final class InjectorShell
             // Lazily initializes bindingData and jitBindingData, if they were not already
             // initialized with a parent injector by {@link #parent(InjectorImpl)}.
             if (bindingData == null) {
-                jitBindingData = new InjectorJitBindingData(Optional.empty());
-                bindingData = new InjectorBindingData(Optional.empty());
+                int expectedBindings = elements.size() + 3;
+                jitBindingData = new InjectorJitBindingData(Optional.empty(), expectedBindings / 2);
+                bindingData = new InjectorBindingData(Optional.empty(), expectedBindings);
             }
             return jitBindingData.lock();
         }
 
         private boolean elementsRecorded;
+        private int elementKindsMask;
 
         /**
          * Records the modules' elements. This is where user configure() methods run, and none of it
@@ -192,10 +194,11 @@ final class InjectorShell
                 elements.addAll(BindingSourceRestriction.check(GUICE_INTERNAL, elements));
             }
 
-            // Look for injector-changing options
+            // Look for injector-changing options and classify remaining elements in one pass
             InjectorOptionsProcessor optionsProcessor = new InjectorOptionsProcessor(errors);
             optionsProcessor.process(null, elements);
             options = optionsProcessor.getOptions(stage, options);
+            elementKindsMask = optionsProcessor.getElementKindsMask();
         }
 
         /**
@@ -224,11 +227,15 @@ final class InjectorShell
 
             stopwatch.resetAndLog("Module execution");
 
-            new MessageProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_MESSAGE) != 0) {
+                new MessageProcessor(errors).process(injector, elements);
+            }
 
             stopwatch.resetAndLog("Interceptors creation");
 
-            new ListenerBindingProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_LISTENER) != 0) {
+                new ListenerBindingProcessor(errors).process(injector, elements);
+            }
             List<TypeListenerBinding> typeListenerBindings =
                     injector.getBindingData().getTypeListenerBindings();
             injector.membersInjectorStore = new MembersInjectorStore(injector, typeListenerBindings);
@@ -238,10 +245,14 @@ final class InjectorShell
                     new ProvisionListenerCallbackStore(provisionListenerBindings);
             stopwatch.resetAndLog("TypeListeners & ProvisionListener creation");
 
-            new ScopeBindingProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_SCOPE) != 0) {
+                new ScopeBindingProcessor(errors).process(injector, elements);
+            }
             stopwatch.resetAndLog("Scopes creation");
 
-            new TypeConverterBindingProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_CONVERTER) != 0) {
+                new TypeConverterBindingProcessor(errors).process(injector, elements);
+            }
             stopwatch.resetAndLog("Converters creation");
 
             bindStage(injector, stage);
@@ -251,25 +262,35 @@ final class InjectorShell
             // Process all normal bindings, then UntargettedBindings.
             // This is necessary because UntargettedBindings can create JIT bindings
             // and need all their other dependencies set up ahead of time.
-            new BindingProcessor(errors, initializer, processedBindingData).process(injector, elements);
-            new UntargettedBindingProcessor(errors, processedBindingData).process(injector, elements);
+            if ((elementKindsMask & (InjectorOptionsProcessor.HAS_BINDING | InjectorOptionsProcessor.HAS_PRIVATE)) != 0) {
+                new BindingProcessor(errors, initializer, processedBindingData).process(injector, elements);
+            }
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_BINDING) != 0) {
+                new UntargettedBindingProcessor(errors, processedBindingData).process(injector, elements);
+            }
             stopwatch.resetAndLog("Binding creation");
             // lookups can create jit bindings, so do that early, but after untargeted bindings so that
             // we leverage those bindings if they exist.
-            new LookupBindingProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_LOOKUP) != 0) {
+                new LookupBindingProcessor(errors).process(injector, elements);
+            }
             stopwatch.resetAndLog("lookup binding creation");
 
-            new ModuleAnnotatedMethodScannerProcessor(errors).process(injector, elements);
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_SCANNER) != 0) {
+                new ModuleAnnotatedMethodScannerProcessor(errors).process(injector, elements);
+            }
             stopwatch.resetAndLog("Module annotated method scanners creation");
 
             List<InjectorShell> injectorShells = new ArrayList<>();
             injectorShells.add(new InjectorShell(elements, injector));
 
             // recursively build child shells
-            PrivateElementProcessor processor = new PrivateElementProcessor(errors);
-            processor.process(injector, elements);
-            for (Builder builder : processor.getInjectorShellBuilders()) {
-                injectorShells.addAll(builder.build(initializer, processedBindingData, stopwatch, errors));
+            if ((elementKindsMask & InjectorOptionsProcessor.HAS_PRIVATE) != 0) {
+                PrivateElementProcessor processor = new PrivateElementProcessor(errors);
+                processor.process(injector, elements);
+                for (Builder builder : processor.getInjectorShellBuilders()) {
+                    injectorShells.addAll(builder.build(initializer, processedBindingData, stopwatch, errors));
+                }
             }
             stopwatch.resetAndLog("Private environment creation");
 

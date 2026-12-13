@@ -21,7 +21,7 @@ final class InjectorJitBindingData
      */
     // ConcurrentHashMap so that element processing, which runs outside the family creation lock,
     // can read the family's JIT bindings safely; writes remain serialized by the creation lock.
-    private final Map<Key<?>, BindingImpl<?>> jitBindings = new ConcurrentHashMap<>();
+    private final Map<Key<?>, BindingImpl<?>> jitBindings;
     /**
      * Cache of Keys that we were unable to create JIT bindings for, so we don't keep trying. Guarded
      * by {@link #lock}.
@@ -43,9 +43,20 @@ final class InjectorJitBindingData
 
     InjectorJitBindingData(Optional<InjectorJitBindingData> parent)
     {
+        this(parent, 16);
+    }
+
+    InjectorJitBindingData(Optional<InjectorJitBindingData> parent, int expectedBindings)
+    {
         this.parent = parent;
         this.lock = parent.isPresent() ? parent.orElseThrow().lock() : this;
         this.bannedKeys = new WeakKeySet(lock);
+        this.jitBindings = new ConcurrentHashMap<>(Math.max(16, expectedBindings));
+    }
+
+    boolean hasJitBindings()
+    {
+        return !jitBindings.isEmpty();
     }
 
     Map<Key<?>, BindingImpl<?>> getJitBindings()

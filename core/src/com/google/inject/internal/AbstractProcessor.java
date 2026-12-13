@@ -49,6 +49,9 @@ abstract class AbstractProcessor
 
     public void process(InjectorImpl injector, List<Element> elements)
     {
+        if (elements.isEmpty()) {
+            return;
+        }
         Errors errorsAnyElement = this.errors;
         this.injector = injector;
         try {

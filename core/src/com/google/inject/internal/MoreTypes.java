@@ -90,13 +90,33 @@ public class MoreTypes
     public static <T> TypeLiteral<T> canonicalizeForKey(TypeLiteral<T> typeLiteral)
     {
         Type type = typeLiteral.getType();
+        if (type instanceof Class<?> clazz) {
+            // Fast path for non-array raw classes: always fully specified and never a parameterized
+            // jakarta.inject.Provider<T>. Only check primitive wrapper map when actually primitive.
+            if (clazz == jakarta.inject.Provider.class) {
+                throw new ClassCastException(clazz + " cannot be cast to " + ParameterizedType.class.getName());
+            }
+            if (clazz.isPrimitive()) {
+                @SuppressWarnings("unchecked")
+                TypeLiteral<T> wrapped = (TypeLiteral<T>) PRIMITIVE_TO_WRAPPER.get(typeLiteral);
+                if (wrapped != null) {
+                    return wrapped;
+                }
+            }
+            if (typeLiteral.getClass() == TypeLiteral.class) {
+                return typeLiteral;
+            }
+            @SuppressWarnings("unchecked")
+            TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(clazz);
+            return recreated;
+        }
+
         if (!isFullySpecified(type)) {
             Errors errors = new Errors().keyNotFullySpecified(typeLiteral);
             throw new ConfigurationException(errors.getMessages());
         }
 
-        if (
-        typeLiteral.getRawType() == jakarta.inject.Provider.class) {
+        if (typeLiteral.getRawType() == jakarta.inject.Provider.class) {
             ParameterizedType parameterizedType = (ParameterizedType) type;
 
             // the following casts are generally unsafe, but com.google.inject.Provider extends
@@ -108,12 +128,6 @@ public class MoreTypes
             return guiceProviderType;
         }
 
-        @SuppressWarnings("unchecked")
-        TypeLiteral<T> wrappedPrimitives = (TypeLiteral<T>) PRIMITIVE_TO_WRAPPER.get(typeLiteral);
-        if (wrappedPrimitives != null) {
-            return wrappedPrimitives;
-        }
-
         // If we know this isn't a subclass, return as-is.
         if (typeLiteral.getClass() == TypeLiteral.class) {
             return typeLiteral;
@@ -122,7 +136,7 @@ public class MoreTypes
         // recreate the TypeLiteral to avoid anonymous TypeLiterals from holding refs to their
         // surrounding classes.
         @SuppressWarnings("unchecked")
-        TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(typeLiteral.getType());
+        TypeLiteral<T> recreated = (TypeLiteral<T>) TypeLiteral.get(type);
         return recreated;
     }
 

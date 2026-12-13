@@ -51,6 +51,11 @@ final class DefaultConstructionProxyFactory<T>
     @Override
     public ConstructionProxy<T> create()
     {
+        return create(injectionPoint);
+    }
+
+    static <T> ConstructionProxy<T> create(InjectionPoint injectionPoint)
+    {
         @SuppressWarnings("unchecked") // the injection point is for a constructor of T
         final Constructor<T> constructor = (Constructor<T>) injectionPoint.getMember();
 

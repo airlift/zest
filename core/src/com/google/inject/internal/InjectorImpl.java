@@ -51,7 +51,6 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -73,6 +72,7 @@ final class InjectorImpl
         implements Injector, Lookups
 {
     public static final TypeLiteral<String> STRING_TYPE = TypeLiteral.get(String.class);
+    private static final Key<String> STRING_KEY = Key.get(String.class);
 
     /**
      * Options that control how the injector behaves.
@@ -154,6 +154,7 @@ final class InjectorImpl
         this.bindingData = bindingData;
         this.jitBindingData = jitBindingData;
         this.options = injectorOptions;
+        this.constructors = new ConstructorInjectorStore(this);
 
         if (parent != null) {
             localContext = parent.localContext;
@@ -174,8 +175,8 @@ final class InjectorImpl
         @SuppressWarnings("unchecked") // safe because we only put matching entries into the map
         var list =
                 (List<Binding<T>>)
-                        (List) bindingData.getIndexedExplicitBindings().get(requireNonNull(type, "type"));
-        return Collections.unmodifiableList(list);
+                        (List) bindingData.getExplicitBindingsByType(requireNonNull(type, "type"));
+        return list;
     }
 
     /**
@@ -206,12 +207,16 @@ final class InjectorImpl
         if (explicitBinding != null) {
             return explicitBinding;
         }
-        synchronized (jitBindingData.lock()) {
-            // See if any jit bindings have been created for this key.
-            for (InjectorImpl injector = this; injector != null; injector = injector.parent) {
-                var jitBinding = injector.jitBindingData.getJitBinding(key);
-                if (jitBinding != null) {
-                    return jitBinding;
+        // Fast path: skip the family lock when this is a root injector with no JIT bindings yet
+        // (e.g., while processing explicit bindings during injector construction).
+        if (parent != null || jitBindingData.hasJitBindings()) {
+            synchronized (jitBindingData.lock()) {
+                // See if any jit bindings have been created for this key.
+                for (InjectorImpl injector = this; injector != null; injector = injector.parent) {
+                    var jitBinding = injector.jitBindingData.getJitBinding(key);
+                    if (jitBinding != null) {
+                        return jitBinding;
+                    }
                 }
             }
         }
@@ -533,8 +538,12 @@ final class InjectorImpl
     private <T> BindingImpl<T> convertConstantStringBinding(Key<T> key, Errors errors)
             throws ErrorsException
     {
+        boolean annotated = key.getAnnotationType() != null;
+        if (!bindingData.hasConstantStringBinding(annotated)) {
+            return null;
+        }
         // Find a constant string binding.
-        Key<String> stringKey = key.ofType(STRING_TYPE);
+        Key<String> stringKey = annotated ? key.ofType(STRING_TYPE) : STRING_KEY;
         BindingImpl<String> stringBinding = bindingData.getExplicitBinding(stringKey);
         if (stringBinding == null || !stringBinding.isConstant()) {
             return null;
@@ -1034,12 +1043,9 @@ final class InjectorImpl
             }
         }
 
-        // Retrieve the sources before checking for banned key to guard against sources becoming null
-        // due to a full GC happening after calling jitBindingData.isBanned and
-        // state.getSourcesForBannedKey.
-        // TODO(user): Consolidate these two APIs.
+        // Retrieve the sources atomically: non-null iff key is currently banned.
         Set<Object> sources = jitBindingData.getSourcesForBannedKey(key);
-        if (jitBindingData.isBannedKey(key)) {
+        if (sources != null) {
             throw errors.childBindingAlreadySet(key, sources).toException();
         }
 
@@ -1072,15 +1078,6 @@ final class InjectorImpl
             throws ErrorsException
     {
         int numErrorsBefore = errors.size();
-
-        // Retrieve the sources before checking for a banned key to guard against sources becoming null
-        // due to a full GC happening after calling jitBindingData.isBanned and
-        // jitBindingData.getSourcesForBannedKey.
-        // TODO(user): Consolidate these two APIs.
-        Set<Object> sources = jitBindingData.getSourcesForBannedKey(key);
-        if (jitBindingData.isBannedKey(key)) {
-            throw errors.childBindingAlreadySet(key, sources).toException();
-        }
 
         // Handle cases where T is a Provider<?>.
         if (isProvider(key)) {
@@ -1253,7 +1250,7 @@ final class InjectorImpl
     /**
      * Cached constructor injectors for each type
      */
-    final ConstructorInjectorStore constructors = new ConstructorInjectorStore(this);
+    final ConstructorInjectorStore constructors;
 
     /**
      * Cached field and method injectors for each type.

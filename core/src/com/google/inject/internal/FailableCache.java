@@ -51,34 +51,62 @@ public abstract class FailableCache<K, V>
     private static final class InFlight
     {
         final Thread owner = Thread.currentThread();
-        private Object result;
+        private volatile Object result;
+        private volatile int waiters;
 
-        synchronized void complete(Object value)
+        void complete(Object value)
         {
             result = value;
-            notifyAll();
+            // Volatile write to result happens-before volatile read of waiters; await() increments
+            // waiters before re-reading result inside the monitor, so a waiting thread cannot miss
+            // this wakeup. Uncontended loads (the common case during injector creation) skip the
+            // monitor entirely.
+            if (waiters > 0) {
+                synchronized (this) {
+                    notifyAll();
+                }
+            }
         }
 
         synchronized Object await()
         {
+            if (result != null) {
+                return result;
+            }
+            waiters++;
             boolean interrupted = false;
-            while (result == null) {
-                try {
-                    wait();
+            try {
+                while (result == null) {
+                    try {
+                        wait();
+                    }
+                    catch (InterruptedException e) {
+                        // uninterruptible, like the CompletableFuture.join it replaces
+                        interrupted = true;
+                    }
                 }
-                catch (InterruptedException e) {
-                    // uninterruptible, like the CompletableFuture.join it replaces
-                    interrupted = true;
+                return result;
+            }
+            finally {
+                waiters--;
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
                 }
             }
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
-            return result;
         }
     }
 
-    private final ConcurrentHashMap<K, Object> map = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<K, Object> map;
+
+    protected FailableCache()
+    {
+        this.map = new ConcurrentHashMap<>();
+    }
+
+    protected FailableCache(int initialCapacity)
+    {
+        this.map = new ConcurrentHashMap<>(Math.max(16, initialCapacity));
+    }
 
     protected abstract V create(K key, Errors errors) throws ErrorsException;
 

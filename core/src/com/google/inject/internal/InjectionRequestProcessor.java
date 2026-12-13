@@ -169,38 +169,13 @@ final class InjectionRequestProcessor
                     // Run injections if we're not in tool stage (ie, PRODUCTION or DEV),
                     // or if we are in tool stage and the injection point is toolable.
                     if (!isStageTool || memberInjector.getInjectionPoint().isToolable()) {
-                        if (InternalFlags.getUseMethodHandlesForMemberInjectionOption()) {
-                            try {
-                                // In theory, constructing the handle to invoke it exactly once is expensive and
-                                // wasteful, and it is true for
-                                // directly injecting the member this is probably slower than the reflective
-                                // SingleFieldInjector. However,
-                                // by taking this path we::
-                                // 1. Don't need to construct fastclasses for method injections
-                                // (SingleMethodInjector).
-                                // 2. construct fast classes for transitive injections (constructors/@Provides
-                                // methods).
-                                // 3. Can leverage or initialize caches for transitive InternalFactory.getHandle
-                                // calls.
-                                memberInjector
-                                        .getInjectHandle(new LinkageContext())
-                                        .invokeExact((Object) null, context);
-                            }
-                            catch (InternalProvisionException e) {
-                                errors.merge(e);
-                            }
-                            catch (Throwable t) {
-                                // This will propagate unexpected Errors.
-                                throw InternalMethodHandles.sneakyThrow(t);
-                            }
+                        // Static injection runs at most once per injector, so invoke directly
+                        // instead of compiling a one-shot MethodHandle chain.
+                        try {
+                            memberInjector.inject(context, null);
                         }
-                        else {
-                            try {
-                                memberInjector.inject(context, null);
-                            }
-                            catch (InternalProvisionException e) {
-                                errors.merge(e);
-                            }
+                        catch (InternalProvisionException e) {
+                            errors.merge(e);
                         }
                     }
                 }

@@ -255,6 +255,18 @@ class MembersInjectorImpl<T>
     static final class MethodHandleMembersInjectorImpl<T>
             extends MembersInjectorImpl<T>
     {
+        /**
+         * Number of invocations handled by the direct path before compiling and caching composed
+         * method handles. Composing handles walks the transitive dependency graph via
+         * {@code InternalFactory.getHandle}, which is expensive for one-shot singletons and
+         * {@code toInstance} bindings, while hot unscoped types cross this threshold quickly and
+         * still get the compiled handle path.
+         */
+        private static final int METHOD_HANDLE_THRESHOLD = 16;
+
+        // Benign race: at worst shifts the threshold by a few calls on concurrent first injections.
+        private int invocations;
+
         // Lazily allocated and initialized.
         private volatile MethodHandle doInjectHandle;
         private volatile MethodHandle notifyListenersHandle;
@@ -278,8 +290,17 @@ class MembersInjectorImpl<T>
         protected void injectMembers(T instance, InternalContext ctx)
                 throws InternalProvisionException
         {
+            MethodHandle handle = injectMembersAndNotifyListenersHandle;
+            if (handle == null) {
+                if (invocations < METHOD_HANDLE_THRESHOLD) {
+                    invocations++;
+                    super.injectMembers(instance, ctx);
+                    return;
+                }
+                handle = getInjectMembersAndNotifyListenersHandle(null);
+            }
             try {
-                getInjectMembersAndNotifyListenersHandle(null).invokeExact(instance, ctx);
+                handle.invokeExact(instance, ctx);
             }
             catch (InternalProvisionException ipe) {
                 throw ipe;
@@ -293,8 +314,17 @@ class MembersInjectorImpl<T>
         protected void notifyListeners(T instance)
                 throws InternalProvisionException
         {
+            MethodHandle handle = notifyListenersHandle;
+            if (handle == null) {
+                if (invocations < METHOD_HANDLE_THRESHOLD) {
+                    invocations++;
+                    super.notifyListeners(instance);
+                    return;
+                }
+                handle = getNotifyListenersHandle();
+            }
             try {
-                getNotifyListenersHandle().invokeExact((Object) instance);
+                handle.invokeExact((Object) instance);
             }
             catch (InternalProvisionException ipe) {
                 throw ipe;
@@ -308,8 +338,17 @@ class MembersInjectorImpl<T>
         protected void doInjectMembers(T instance, InternalContext context, boolean toolableOnly)
                 throws InternalProvisionException
         {
+            MethodHandle handle = doInjectHandle;
+            if (handle == null) {
+                if (invocations < METHOD_HANDLE_THRESHOLD) {
+                    invocations++;
+                    super.doInjectMembers(instance, context, toolableOnly);
+                    return;
+                }
+                handle = getDoInjectHandle(null);
+            }
             try {
-                getDoInjectHandle(null).invokeExact((Object) instance, context, toolableOnly);
+                handle.invokeExact((Object) instance, context, toolableOnly);
             }
             catch (InternalProvisionException ipe) {
                 throw ipe;

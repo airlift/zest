@@ -12,7 +12,7 @@ import com.google.inject.internal.GuiceInternal;
 
 import java.lang.annotation.Annotation;
 import java.util.ArrayDeque;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.Formatter;
 import java.util.HashMap;
@@ -98,73 +98,47 @@ public final class BindingSourceRestriction
     public static ImmutableList<Message> check(GuiceInternal guiceInternal, List<Element> elements)
     {
         requireNonNull(guiceInternal);
-        ImmutableList<Message> errorMessages = check(elements);
+        List<Message> errorMessages = checkElements(elements, null);
         // Clear all the permit maps after the checks are done.
-        elements.forEach(BindingSourceRestriction::clear);
+        clearElements(elements);
+        return errorMessages == null ? ImmutableList.of() : ImmutableList.copyOf(errorMessages);
+    }
+
+    private static List<Message> checkElements(List<Element> elements, List<Message> errorMessages)
+    {
+        for (int i = 0, size = elements.size(); i < size; i++) {
+            Element element = elements.get(i);
+            if (element instanceof Binding<?> binding) {
+                Message errorMessage = checkBinding(binding);
+                if (errorMessage != null) {
+                    if (errorMessages == null) {
+                        errorMessages = new ArrayList<>();
+                    }
+                    errorMessages.add(errorMessage);
+                }
+            }
+            else if (element instanceof PrivateElements privateElements) {
+                errorMessages = checkElements(privateElements.getElements(), errorMessages);
+            }
+        }
         return errorMessages;
     }
 
-    private static ImmutableList<Message> check(List<Element> elements)
-    {
-        ImmutableList.Builder<Message> errorMessagesBuilder = ImmutableList.builder();
-        for (Element element : elements) {
-            errorMessagesBuilder.addAll(check(element));
-        }
-        return errorMessagesBuilder.build();
-    }
-
-    /**
-     * Stateless, so one instance serves every element of every injector.
-     */
-    private static final DefaultElementVisitor<ImmutableList<Message>> CHECK_VISITOR =
-            new DefaultElementVisitor<ImmutableList<Message>>()
-            {
-                // Base case.
-                @Override
-                protected ImmutableList<Message> visitOther(Element element)
-                {
-                    return ImmutableList.of();
-                }
-
-                // Base case.
-                @Override
-                public <T> ImmutableList<Message> visit(Binding<T> binding)
-                {
-                    Optional<Message> errorMessage = check(binding);
-                    if (errorMessage.isPresent()) {
-                        return ImmutableList.of(errorMessage.orElseThrow());
-                    }
-                    return ImmutableList.of();
-                }
-
-                // Recursive case.
-                @Override
-                public ImmutableList<Message> visit(PrivateElements privateElements)
-                {
-                    return check(privateElements.getElements());
-                }
-            };
-
-    private static ImmutableList<Message> check(Element element)
-    {
-        return element.acceptVisitor(CHECK_VISITOR);
-    }
-
-    private static Optional<Message> check(Binding<?> binding)
+    private static Message checkBinding(Binding<?> binding)
     {
         Key<?> key = binding.getKey();
         // Module Bindings are all explicit and have an ElementSource.
         ElementSource elementSource = (ElementSource) binding.getSource();
         RestrictedBindingSource restriction = getRestriction(key);
         if (restriction == null) {
-            return Optional.empty();
+            return null;
         }
         ImmutableSet<Class<? extends Annotation>> permits = getAllPermits(elementSource);
         ImmutableSet<Class<? extends Annotation>> acceptablePermits =
                 ImmutableSet.copyOf(restriction.permits());
         boolean bindingPermitted = permits.stream().anyMatch(acceptablePermits::contains);
         if (bindingPermitted || isExempt(elementSource, restriction.exemptModules())) {
-            return Optional.empty();
+            return null;
         }
         String violationMessage =
                 getViolationMessage(
@@ -173,9 +147,9 @@ public final class BindingSourceRestriction
             Formatter sourceFormatter = new Formatter();
             Errors.formatSource(sourceFormatter, elementSource);
             logger.log(Level.WARNING, violationMessage + "\n" + sourceFormatter);
-            return Optional.empty();
+            return null;
         }
-        return Optional.of(new Message(elementSource, violationMessage));
+        return new Message(elementSource, violationMessage);
     }
 
     private static String getViolationMessage(
@@ -203,7 +177,7 @@ public final class BindingSourceRestriction
         ImmutableSet.Builder<Class<? extends Annotation>> permitsBuilder = ImmutableSet.builder();
         permitsBuilder.addAll(elementSource.moduleSource.getPermitMap().getPermits(elementSource));
         if (elementSource.scanner != null) {
-            getPermits(elementSource.scanner.getClass()).forEach(permitsBuilder::add);
+            permitsBuilder.addAll(getPermits(elementSource.scanner.getClass()));
         }
         if (elementSource.getOriginalElementSource() != null
                 && elementSource.trustedOriginalElementSource) {
@@ -232,36 +206,21 @@ public final class BindingSourceRestriction
         return Stream.concat(modules, getAllModules(elementSource.getOriginalElementSource()));
     }
 
-    /**
-     * Stateless, so one instance serves every element of every injector.
-     */
-    private static final DefaultElementVisitor<Void> CLEAR_VISITOR =
-            new DefaultElementVisitor<Void>()
-            {
-                // Base case.
-                @Override
-                protected Void visitOther(Element element)
-                {
-                    Object source = element.getSource();
-                    // Some Module Elements, like Message, don't always have an ElementSource.
-                    if (source instanceof ElementSource) {
-                        clear((ElementSource) source);
-                    }
-                    return null;
-                }
-
-                // Recursive case.
-                @Override
-                public Void visit(PrivateElements privateElements)
-                {
-                    privateElements.getElements().forEach(BindingSourceRestriction::clear);
-                    return null;
-                }
-            };
-
-    private static void clear(Element element)
+    private static void clearElements(List<Element> elements)
     {
-        element.acceptVisitor(CLEAR_VISITOR);
+        for (int i = 0, size = elements.size(); i < size; i++) {
+            Element element = elements.get(i);
+            if (element instanceof PrivateElements privateElements) {
+                clearElements(privateElements.getElements());
+            }
+            else {
+                Object source = element.getSource();
+                // Some Module Elements, like Message, don't always have an ElementSource.
+                if (source instanceof ElementSource elementSource) {
+                    clear(elementSource);
+                }
+            }
+        }
     }
 
     private static void clear(ElementSource elementSource)
@@ -366,19 +325,24 @@ public final class BindingSourceRestriction
          */
         void pushModule(Class<?> module, ModuleSource moduleSource)
         {
-            List<Class<? extends Annotation>> newModulePermits =
-                    getPermits(module)
-                            .filter(permit -> !currentModulePermits.contains(permit))
-                            .collect(toList());
             // Save the parent module's permits so that they can be restored when the Binder exits this
             // new (child) module's configure method.
             modulePermitsStack.push(currentModulePermits);
-            if (!newModulePermits.isEmpty()) {
-                currentModulePermits =
-                        ImmutableSet.<Class<? extends Annotation>>builder()
-                                .addAll(currentModulePermits)
-                                .addAll(newModulePermits)
-                                .build();
+            ImmutableSet<Class<? extends Annotation>> modulePermitAnnotations = getPermits(module);
+            if (!modulePermitAnnotations.isEmpty()) {
+                ImmutableSet.Builder<Class<? extends Annotation>> builder = null;
+                for (Class<? extends Annotation> permit : modulePermitAnnotations) {
+                    if (!currentModulePermits.contains(permit)) {
+                        if (builder == null) {
+                            builder = ImmutableSet.<Class<? extends Annotation>>builder()
+                                    .addAll(currentModulePermits);
+                        }
+                        builder.add(permit);
+                    }
+                }
+                if (builder != null) {
+                    currentModulePermits = builder.build();
+                }
             }
             modulePermits.put(moduleSource, currentModulePermits);
         }
@@ -408,20 +372,44 @@ public final class BindingSourceRestriction
         }
     }
 
-    private static Stream<Class<? extends Annotation>> getPermits(Class<?> clazz)
+    /**
+     * Permit annotations on a class are immutable class metadata, and almost no module carries any.
+     * Caching them per class avoids reflection and stream pipelines on every module installation.
+     */
+    private static final ClassValue<ImmutableSet<Class<? extends Annotation>>> MODULE_PERMITS =
+            new ClassValue<>()
+            {
+                @Override
+                protected ImmutableSet<Class<? extends Annotation>> computeValue(Class<?> clazz)
+                {
+                    ImmutableSet.Builder<Class<? extends Annotation>> builder = null;
+                    for (Annotation annotation : clazz.getAnnotations()) {
+                        Class<? extends Annotation> annotationType = annotation.annotationType();
+                        if (annotationType.isAnnotationPresent(RestrictedBindingSource.Permit.class)) {
+                            if (builder == null) {
+                                builder = ImmutableSet.builder();
+                            }
+                            builder.add(annotationType);
+                        }
+                    }
+                    // Pick up annotations on anonymous classes (e.g. new @Bar Foo() { ... }):
+                    if (clazz.getAnnotatedSuperclass() != null) {
+                        for (Annotation annotation : clazz.getAnnotatedSuperclass().getAnnotations()) {
+                            Class<? extends Annotation> annotationType = annotation.annotationType();
+                            if (annotationType.isAnnotationPresent(RestrictedBindingSource.Permit.class)) {
+                                if (builder == null) {
+                                    builder = ImmutableSet.builder();
+                                }
+                                builder.add(annotationType);
+                            }
+                        }
+                    }
+                    return builder == null ? ImmutableSet.of() : builder.build();
+                }
+            };
+
+    private static ImmutableSet<Class<? extends Annotation>> getPermits(Class<?> clazz)
     {
-        Stream<Annotation> annotations = Arrays.stream(clazz.getAnnotations());
-        // Pick up annotations on anonymous classes (e.g. new @Bar Foo() { ... }):
-        if (clazz.getAnnotatedSuperclass() != null) {
-            annotations =
-                    Stream.concat(
-                            annotations, Arrays.stream(clazz.getAnnotatedSuperclass().getAnnotations()));
-        }
-        @SuppressWarnings("unchecked") // force wildcard alignment
-        Stream<Class<? extends Annotation>> permits =
-        annotations
-                .<Class<? extends Annotation>>map(Annotation::annotationType)
-                .filter(a -> a.isAnnotationPresent(RestrictedBindingSource.Permit.class));
-        return permits;
+        return MODULE_PERMITS.get(clazz);
     }
 }

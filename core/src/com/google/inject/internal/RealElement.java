@@ -95,11 +95,14 @@ class RealElement
     @Override
     public boolean equals(Object o)
     {
-        return o instanceof Element
-                && ((Element) o).setName().equals(setName())
-                && ((Element) o).uniqueId() == uniqueId()
-                && ((Element) o).type() == type()
-                && ((Element) o).keyType().equals(keyType());
+        if (o == this) {
+            return true;
+        }
+        return o instanceof Element other
+                && other.uniqueId() == uniqueId
+                && other.type() == type
+                && other.setName().equals(setName)
+                && other.keyType().equals(keyType);
     }
 
     @Override

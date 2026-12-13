@@ -145,7 +145,10 @@ final class MembersInjectorStore
             Set<InjectionPoint> injectionPoints,
             Errors errors)
     {
-        List<SingleMemberInjector> injectors = new ArrayList<>();
+        if (injectionPoints.isEmpty()) {
+            return ImmutableList.of();
+        }
+        List<SingleMemberInjector> injectors = new ArrayList<>(injectionPoints.size());
         for (InjectionPoint injectionPoint : injectionPoints) {
             try {
                 Errors errorsForMember =

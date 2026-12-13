@@ -466,6 +466,28 @@ public class MembersInjectorTest
         assertTrue(rmi.called, "Member injection should happen");
     }
 
+    @Test
+    public void testRepeatedMemberInjectionAcrossMethodHandleThreshold()
+    {
+        Injector injector =
+                Guice.createInjector(
+                        new AbstractModule()
+                        {
+                            @Override
+                            protected void configure()
+                            {
+                                bind(C.class).toInstance(myFavouriteC);
+                            }
+                        });
+        MembersInjector<A<C>> membersInjector = injector.getMembersInjector(new TypeLiteral<A<C>>() {});
+        for (int i = 0; i < 32; i++) {
+            A<C> a = new A<>();
+            membersInjector.injectMembers(a);
+            assertSame(myFavouriteC, a.t);
+            assertSame(myFavouriteC, a.b.c);
+        }
+    }
+
     static class A<T>
     {
         @Inject
