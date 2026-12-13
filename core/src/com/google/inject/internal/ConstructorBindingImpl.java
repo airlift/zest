@@ -48,6 +48,8 @@ final class ConstructorBindingImpl<T>
 {
     private final Factory<T> factory;
     private final InjectionPoint constructorInjectionPoint;
+    // Benign lazy cache populated once the binding is initialized.
+    private ImmutableSet<Dependency<?>> dependencies;
 
     private ConstructorBindingImpl(
             InjectorImpl injector,
@@ -235,11 +237,24 @@ final class ConstructorBindingImpl<T>
     @Override
     public Set<Dependency<?>> getDependencies()
     {
-        return Dependency.forInjectionPoints(
-                new ImmutableSet.Builder<InjectionPoint>()
-                        .add(getConstructor())
-                        .addAll(getInjectableMembers())
-                        .build());
+        ImmutableSet<Dependency<?>> local = dependencies;
+        if (local == null) {
+            InjectionPoint constructor = getConstructor();
+            Set<InjectionPoint> injectableMembers = getInjectableMembers();
+            if (injectableMembers.isEmpty()) {
+                local = ImmutableSet.copyOf(constructor.getDependencies());
+            }
+            else {
+                ImmutableSet.Builder<Dependency<?>> builder = ImmutableSet.builder();
+                builder.addAll(constructor.getDependencies());
+                for (InjectionPoint injectionPoint : injectableMembers) {
+                    builder.addAll(injectionPoint.getDependencies());
+                }
+                local = builder.build();
+            }
+            dependencies = local;
+        }
+        return local;
     }
 
     @Override

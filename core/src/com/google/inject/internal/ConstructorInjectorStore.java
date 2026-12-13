@@ -16,7 +16,11 @@
 
 package com.google.inject.internal;
 
+import com.google.common.collect.ImmutableSet;
+import com.google.inject.ConfigurationException;
 import com.google.inject.spi.InjectionPoint;
+
+import java.util.Set;
 
 /**
  * Constructor injectors by type.
@@ -80,19 +84,39 @@ final class ConstructorInjectorStore
         SingleParameterInjector<?>[] constructorParameterInjectors =
                 injector.getParametersInjectors(injectionPoint.getDependencies(), errors);
 
-        @SuppressWarnings("unchecked") // the injector type agrees with the injection point type
-        MembersInjectorImpl<T> membersInjector =
-                (MembersInjectorImpl<T>)
-                        injector.membersInjectorStore.get(injectionPoint.getDeclaringType(), errors);
+        MembersInjectorImpl<T> membersInjector = null;
+        Set<InjectionPoint> injectableMembers = ImmutableSet.of();
+        if (!hasNoMembersOrListeners(injectionPoint)) {
+            @SuppressWarnings("unchecked") // the injector type agrees with the injection point type
+            MembersInjectorImpl<T> loaded =
+                    (MembersInjectorImpl<T>)
+                            injector.membersInjectorStore.get(injectionPoint.getDeclaringType(), errors);
+            membersInjector = loaded;
+            injectableMembers = loaded.getInjectionPoints();
+        }
         ConstructionProxyFactory<T> factory = new DefaultConstructionProxyFactory<>(injectionPoint);
 
         errors.throwIfNewErrors(numErrorsBefore);
 
         return new ConstructorInjector<T>(
-                membersInjector.getInjectionPoints(),
+                injectableMembers,
                 factory.create(),
                 constructorParameterInjectors,
                 membersInjector,
                 injector.circularFactoryIdFactory.next());
+    }
+
+    private boolean hasNoMembersOrListeners(InjectionPoint injectionPoint)
+    {
+        if (injector.membersInjectorStore.hasTypeListeners()) {
+            return false;
+        }
+        try {
+            return InjectionPoint.forInstanceMethodsAndFields(injectionPoint.getDeclaringType()).isEmpty();
+        }
+        catch (ConfigurationException ignored) {
+            // Fall through to membersInjectorStore.get() so errors are reported once and cached.
+            return false;
+        }
     }
 }
