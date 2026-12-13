@@ -45,7 +45,7 @@ final class InjectorJitBindingData
     {
         this.parent = parent;
         this.lock = parent.isPresent() ? parent.orElseThrow().lock() : this;
-        this.bannedKeys = new WeakKeySet(lock);
+        this.bannedKeys = new WeakKeySet();
     }
 
     Map<Key<?>, BindingImpl<?>> getJitBindings()

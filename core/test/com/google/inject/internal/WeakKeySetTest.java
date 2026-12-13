@@ -67,7 +67,7 @@ public class WeakKeySetTest
     public void setUp()
             throws Exception
     {
-        set = new WeakKeySet(new Object());
+        set = new WeakKeySet();
     }
 
     @Test

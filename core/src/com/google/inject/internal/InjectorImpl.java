@@ -1032,12 +1032,9 @@ final class InjectorImpl
             }
         }
 
-        // Retrieve the sources before checking for banned key to guard against sources becoming null
-        // due to a full GC happening after calling jitBindingData.isBanned and
-        // state.getSourcesForBannedKey.
-        // TODO(user): Consolidate these two APIs.
+        // Retrieve the sources atomically: non-null iff key is currently banned.
         Set<Object> sources = jitBindingData.getSourcesForBannedKey(key);
-        if (jitBindingData.isBannedKey(key)) {
+        if (sources != null) {
             throw errors.childBindingAlreadySet(key, sources).toException();
         }
 
@@ -1070,15 +1067,6 @@ final class InjectorImpl
             throws ErrorsException
     {
         int numErrorsBefore = errors.size();
-
-        // Retrieve the sources before checking for a banned key to guard against sources becoming null
-        // due to a full GC happening after calling jitBindingData.isBanned and
-        // jitBindingData.getSourcesForBannedKey.
-        // TODO(user): Consolidate these two APIs.
-        Set<Object> sources = jitBindingData.getSourcesForBannedKey(key);
-        if (jitBindingData.isBannedKey(key)) {
-            throw errors.childBindingAlreadySet(key, sources).toException();
-        }
 
         // Handle cases where T is a Provider<?>.
         if (isProvider(key)) {
