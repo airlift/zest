@@ -17,7 +17,11 @@
 package com.google.inject;
 
 import com.google.inject.internal.Annotations;
+import com.google.inject.matcher.Matchers;
 import com.google.inject.name.Names;
+import com.google.inject.spi.InjectionListener;
+import com.google.inject.spi.TypeEncounter;
+import com.google.inject.spi.TypeListener;
 import com.google.inject.util.Providers;
 import jakarta.inject.Inject;
 import org.junit.jupiter.api.Test;
@@ -461,6 +465,166 @@ public class MembersInjectorTest
                     }
                 });
         assertTrue(rmi.called, "Member injection should happen");
+    }
+
+    @Test
+    public void testRepeatedMemberInjectionAcrossMethodHandleThreshold()
+    {
+        Injector injector =
+                Guice.createInjector(
+                        new AbstractModule()
+                        {
+                            @Override
+                            protected void configure()
+                            {
+                                bind(C.class).toInstance(myFavouriteC);
+                            }
+                        });
+        MembersInjector<A<C>> membersInjector = injector.getMembersInjector(new TypeLiteral<A<C>>() {});
+        for (int i = 0; i < 32; i++) {
+            A<C> a = new A<>();
+            membersInjector.injectMembers(a);
+            assertSame(myFavouriteC, a.t);
+            assertSame(myFavouriteC, a.b.c);
+        }
+
+        // Exercise error wrapping across both the direct path and the compiled method-handle path
+        // for a throwing @Inject method, a throwing InjectionListener, and a throwing user
+        // MembersInjector.
+        MembersInjector<InjectionFailure> failingMethodInjector =
+                injector.getMembersInjector(InjectionFailure.class);
+        String firstMethodFailureMessage = null;
+        for (int i = 0; i < 32; i++) {
+            try {
+                failingMethodInjector.injectMembers(new InjectionFailure());
+                fail();
+            }
+            catch (ProvisionException expected) {
+                assertContains(
+                        expected.getMessage(),
+                        "[Guice/ErrorInjectingMethod]: ClassCastException: whoops, failure #1",
+                        "at MembersInjectorTest$InjectionFailure.fail(",
+                        "while locating MembersInjectorTest$InjectionFailure");
+                if (firstMethodFailureMessage == null) {
+                    firstMethodFailureMessage = expected.getMessage();
+                }
+                else {
+                    assertEquals(firstMethodFailureMessage, expected.getMessage());
+                }
+            }
+        }
+
+        InjectionListener<Object> failingListener =
+                new InjectionListener<Object>()
+                {
+                    @Override
+                    public void afterInjection(Object injectee)
+                    {
+                        throw new IllegalStateException("listener boom");
+                    }
+
+                    @Override
+                    public String toString()
+                    {
+                        return "FailingInjectionListener";
+                    }
+                };
+        Injector listenerInjector =
+                Guice.createInjector(
+                        new AbstractModule()
+                        {
+                            @Override
+                            protected void configure()
+                            {
+                                bindListener(
+                                        Matchers.only(TypeLiteral.get(C.class)),
+                                        new TypeListener()
+                                        {
+                                            @Override
+                                            public <I> void hear(TypeLiteral<I> type, TypeEncounter<I> encounter)
+                                            {
+                                                encounter.register(failingListener);
+                                            }
+                                        });
+                            }
+                        });
+        MembersInjector<C> failingListenerMembersInjector = listenerInjector.getMembersInjector(C.class);
+        String firstListenerFailureMessage = null;
+        for (int i = 0; i < 32; i++) {
+            try {
+                failingListenerMembersInjector.injectMembers(new C());
+                fail();
+            }
+            catch (ProvisionException expected) {
+                assertContains(
+                        expected.getMessage(),
+                        "Error notifying InjectionListener FailingInjectionListener of MembersInjectorTest$C.",
+                        "Reason: IllegalStateException: listener boom",
+                        "while locating MembersInjectorTest$C");
+                if (firstListenerFailureMessage == null) {
+                    firstListenerFailureMessage = expected.getMessage();
+                }
+                else {
+                    assertEquals(firstListenerFailureMessage, expected.getMessage());
+                }
+            }
+        }
+
+        MembersInjector<Object> failingUserInjector =
+                new MembersInjector<Object>()
+                {
+                    @Override
+                    public void injectMembers(Object instance)
+                    {
+                        throw new IllegalStateException("user injector boom");
+                    }
+
+                    @Override
+                    public String toString()
+                    {
+                        return "FailingUserMembersInjector";
+                    }
+                };
+        Injector userInjector =
+                Guice.createInjector(
+                        new AbstractModule()
+                        {
+                            @Override
+                            protected void configure()
+                            {
+                                bindListener(
+                                        Matchers.only(TypeLiteral.get(C.class)),
+                                        new TypeListener()
+                                        {
+                                            @Override
+                                            public <I> void hear(TypeLiteral<I> type, TypeEncounter<I> encounter)
+                                            {
+                                                encounter.register(failingUserInjector);
+                                            }
+                                        });
+                            }
+                        });
+        MembersInjector<C> failingUserMembersInjector = userInjector.getMembersInjector(C.class);
+        String firstUserInjectorFailureMessage = null;
+        for (int i = 0; i < 32; i++) {
+            try {
+                failingUserMembersInjector.injectMembers(new C());
+                fail();
+            }
+            catch (ProvisionException expected) {
+                assertContains(
+                        expected.getMessage(),
+                        "Error injecting MembersInjectorTest$C using FailingUserMembersInjector.",
+                        "Reason: IllegalStateException: user injector boom",
+                        "while locating MembersInjectorTest$C");
+                if (firstUserInjectorFailureMessage == null) {
+                    firstUserInjectorFailureMessage = expected.getMessage();
+                }
+                else {
+                    assertEquals(firstUserInjectorFailureMessage, expected.getMessage());
+                }
+            }
+        }
     }
 
     static class A<T>

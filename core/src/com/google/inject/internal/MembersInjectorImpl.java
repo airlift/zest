@@ -253,6 +253,18 @@ class MembersInjectorImpl<T>
     static final class MethodHandleMembersInjectorImpl<T>
             extends MembersInjectorImpl<T>
     {
+        /**
+         * Number of invocations handled by the direct path before compiling and caching composed
+         * method handles. Composing handles walks the transitive dependency graph via
+         * {@code InternalFactory.getHandle}, which is expensive for one-shot singletons and
+         * {@code toInstance} bindings, while hot unscoped types cross this threshold quickly and
+         * still get the compiled handle path.
+         */
+        private static final int METHOD_HANDLE_THRESHOLD = 16;
+
+        // Benign race: at worst shifts the threshold by a few calls on concurrent first injections.
+        private int invocations;
+
         // Lazily allocated and initialized.
         private volatile MethodHandle doInjectHandle;
         private volatile MethodHandle notifyListenersHandle;
@@ -276,8 +288,18 @@ class MembersInjectorImpl<T>
         protected void injectMembers(T instance, InternalContext ctx)
                 throws InternalProvisionException
         {
+            MethodHandle handle = injectMembersAndNotifyListenersHandle;
+            if (handle == null) {
+                if (invocations < METHOD_HANDLE_THRESHOLD) {
+                    invocations++;
+                    super.doInjectMembers(instance, ctx, /* toolableOnly= */ false);
+                    super.notifyListeners(instance);
+                    return;
+                }
+                handle = getInjectMembersAndNotifyListenersHandle(null);
+            }
             try {
-                getInjectMembersAndNotifyListenersHandle(null).invokeExact(instance, ctx);
+                handle.invokeExact(instance, ctx);
             }
             catch (InternalProvisionException ipe) {
                 throw ipe;
@@ -285,6 +307,39 @@ class MembersInjectorImpl<T>
             catch (Throwable t) {
                 throw InternalMethodHandles.sneakyThrow(t);
             }
+        }
+
+        @Override
+        void injectAndNotify(
+                InternalContext context,
+                final T instance,
+                @Nullable final ProvisionListenerStackCallback<T> provisionCallback,
+                final Object source,
+                final boolean toolableOnly)
+                throws InternalProvisionException
+        {
+            if (doInjectHandle == null
+                    && notifyListenersHandle == null
+                    && invocations < METHOD_HANDLE_THRESHOLD) {
+                invocations++;
+                if (provisionCallback != null) {
+                    provisionCallback.provision(
+                            context,
+                            /* dependency= */ null,
+                            (ctx, _) -> {
+                                super.doInjectMembers(instance, ctx, toolableOnly);
+                                return instance;
+                            });
+                }
+                else {
+                    super.doInjectMembers(instance, context, toolableOnly);
+                }
+                if (!toolableOnly) {
+                    super.notifyListeners(instance);
+                }
+                return;
+            }
+            super.injectAndNotify(context, instance, provisionCallback, source, toolableOnly);
         }
 
         @Override
