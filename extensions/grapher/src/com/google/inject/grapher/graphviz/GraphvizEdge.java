@@ -26,15 +26,18 @@ import java.util.List;
  */
 public class GraphvizEdge
 {
+    static final ImmutableList<ArrowType> ARROW_NORMAL = ImmutableList.of(ArrowType.NORMAL);
+    static final ImmutableList<ArrowType> ARROW_NONE = ImmutableList.of(ArrowType.NONE);
+
     private final NodeId headNodeId;
     private String headPortId;
     private CompassPoint headCompassPoint;
-    private List<ArrowType> arrowHead = ImmutableList.of(ArrowType.NORMAL);
+    private List<ArrowType> arrowHead = ARROW_NORMAL;
 
     private final NodeId tailNodeId;
     private String tailPortId;
     private CompassPoint tailCompassPoint;
-    private List<ArrowType> arrowTail = ImmutableList.of(ArrowType.NONE);
+    private List<ArrowType> arrowTail = ARROW_NONE;
 
     private EdgeStyle style = EdgeStyle.SOLID;
 
