@@ -29,6 +29,7 @@ import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Reasonable implementation for {@link NameFactory}. Mostly takes various {@link
@@ -37,6 +38,8 @@ import java.util.List;
 public class ShortNameFactory
         implements NameFactory
 {
+    private static final Pattern PACKAGE_PATTERN = Pattern.compile("(^|[< .\\(])([a-z0-9]+\\.)*");
+
     @Override
     public String getMemberName(Member member)
     {
@@ -151,6 +154,9 @@ public class ShortNameFactory
      */
     private String stripPackages(String str)
     {
-        return str.replaceAll("(^|[< .\\(])([a-z0-9]+\\.)*", "$1");
+        if (str.indexOf('.') < 0) {
+            return str;
+        }
+        return PACKAGE_PATTERN.matcher(str).replaceAll("$1");
     }
 }
