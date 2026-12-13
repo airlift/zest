@@ -16,7 +16,6 @@
 
 package com.google.inject.grapher;
 
-import com.google.common.collect.ImmutableList;
 import com.google.inject.Binding;
 import com.google.inject.spi.ConstructorBinding;
 import com.google.inject.spi.DefaultBindingTargetVisitor;
@@ -30,6 +29,7 @@ import java.lang.reflect.Member;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Default node creator.
@@ -42,10 +42,11 @@ final class DefaultNodeCreator
     @Override
     public Iterable<Node> getNodes(Iterable<Binding<?>> bindings)
     {
-        List<Node> nodes = new ArrayList<>();
-        NodeVisitor visitor = new NodeVisitor();
+        List<Node> nodes =
+                bindings instanceof Collection<?> c ? new ArrayList<>(c.size()) : new ArrayList<>();
+        NodeVisitor visitor = new NodeVisitor(nodes);
         for (Binding<?> binding : bindings) {
-            nodes.addAll(binding.acceptTargetVisitor(visitor));
+            binding.acceptTargetVisitor(visitor);
         }
         return nodes;
     }
@@ -54,8 +55,15 @@ final class DefaultNodeCreator
      * {@link BindingTargetVisitor} that adds nodes to the graph based on the visited {@link Binding}.
      */
     private static final class NodeVisitor
-            extends DefaultBindingTargetVisitor<Object, Collection<Node>>
+            extends DefaultBindingTargetVisitor<Object, Void>
     {
+        private final List<Node> nodes;
+
+        NodeVisitor(List<Node> nodes)
+        {
+            this.nodes = nodes;
+        }
+
         /**
          * Returns a new interface node for the given {@link Binding}.
          */
@@ -90,8 +98,9 @@ final class DefaultNodeCreator
                 T binding,
                 Object instance)
         {
-            Collection<Member> members = new ArrayList<>();
-            for (Dependency<?> dependency : binding.getDependencies()) {
+            Set<Dependency<?>> dependencies = binding.getDependencies();
+            List<Member> members = dependencies.isEmpty() ? List.of() : new ArrayList<>(dependencies.size());
+            for (Dependency<?> dependency : dependencies) {
                 InjectionPoint injectionPoint = dependency.getInjectionPoint();
 
                 if (injectionPoint != null) {
@@ -107,15 +116,17 @@ final class DefaultNodeCreator
          * satisfy injection requests.
          */
         @Override
-        public Collection<Node> visit(ConstructorBinding<?> binding)
+        public Void visit(ConstructorBinding<?> binding)
         {
-            Collection<Member> members = new ArrayList<>();
+            Set<InjectionPoint> injectableMembers = binding.getInjectableMembers();
+            List<Member> members = new ArrayList<>(1 + injectableMembers.size());
             members.add(binding.getConstructor().getMember());
-            for (InjectionPoint injectionPoint : binding.getInjectableMembers()) {
+            for (InjectionPoint injectionPoint : injectableMembers) {
                 members.add(injectionPoint.getMember());
             }
 
-            return ImmutableList.<Node>of(newImplementationNode(binding, members));
+            nodes.add(newImplementationNode(binding, members));
+            return null;
         }
 
         /**
@@ -124,10 +135,11 @@ final class DefaultNodeCreator
          * itself.
          */
         @Override
-        public Collection<Node> visit(InstanceBinding<?> binding)
+        public Void visit(InstanceBinding<?> binding)
         {
-            return ImmutableList.<Node>of(
-                    newInterfaceNode(binding), newInstanceNode(binding, binding.getInstance()));
+            nodes.add(newInterfaceNode(binding));
+            nodes.add(newInstanceNode(binding, binding.getInstance()));
+            return null;
         }
 
         /**
@@ -135,16 +147,18 @@ final class DefaultNodeCreator
          * BindingEdgeType#PROVIDER}.
          */
         @Override
-        public Collection<Node> visit(ProviderInstanceBinding<?> binding)
+        public Void visit(ProviderInstanceBinding<?> binding)
         {
-            return ImmutableList.<Node>of(
-                    newInterfaceNode(binding), newInstanceNode(binding, binding.getUserSuppliedProvider()));
+            nodes.add(newInterfaceNode(binding));
+            nodes.add(newInstanceNode(binding, binding.getUserSuppliedProvider()));
+            return null;
         }
 
         @Override
-        public Collection<Node> visitOther(Binding<?> binding)
+        public Void visitOther(Binding<?> binding)
         {
-            return ImmutableList.<Node>of(newInterfaceNode(binding));
+            nodes.add(newInterfaceNode(binding));
+            return null;
         }
     }
 }

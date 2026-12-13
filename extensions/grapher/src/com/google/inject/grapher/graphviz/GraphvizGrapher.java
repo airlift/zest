@@ -32,12 +32,11 @@ import com.google.inject.spi.InjectionPoint;
 import java.io.PrintWriter;
 import java.lang.reflect.Member;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-
-import static java.util.stream.Collectors.joining;
 
 /**
  * {@link com.google.inject.grapher.InjectorGrapher} implementation that writes out a Graphviz DOT
@@ -51,6 +50,13 @@ import static java.util.stream.Collectors.joining;
 public class GraphvizGrapher
         extends AbstractInjectorGrapher
 {
+    private static final ImmutableList<ArrowType> ARROW_NORMAL_OPEN =
+            ImmutableList.of(ArrowType.NORMAL_OPEN);
+    private static final ImmutableList<ArrowType> ARROW_PROVIDER =
+            ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.NORMAL_OPEN);
+    private static final ImmutableList<ArrowType> ARROW_CONVERTED_CONSTANT =
+            ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.DOT_OPEN);
+
     private final Map<NodeId, GraphvizNode> nodes = new HashMap<>();
     private final List<GraphvizEdge> edges = new ArrayList<>();
     private final NameFactory nameFactory;
@@ -103,7 +109,7 @@ public class GraphvizGrapher
 
     protected Map<String, String> getGraphAttributes()
     {
-        Map<String, String> attrs = new HashMap<>();
+        Map<String, String> attrs = HashMap.newHashMap(1);
         attrs.put("rankdir", rankdir);
         return attrs;
     }
@@ -113,7 +119,11 @@ public class GraphvizGrapher
         out.println("digraph injector {");
 
         Map<String, String> attrs = getGraphAttributes();
-        out.println("graph " + getAttrString(attrs) + ";");
+        StringBuilder sb = new StringBuilder(64);
+        sb.append("graph ");
+        appendAttrString(sb, attrs);
+        sb.append(';');
+        out.println(sb);
     }
 
     protected void finish()
@@ -124,12 +134,15 @@ public class GraphvizGrapher
     protected void renderNode(GraphvizNode node)
     {
         Map<String, String> attrs = getNodeAttributes(node);
-        out.println(node.getIdentifier() + " " + getAttrString(attrs));
+        StringBuilder sb = new StringBuilder(384);
+        sb.append(node.getIdentifier()).append(' ');
+        appendAttrString(sb, attrs);
+        out.println(sb);
     }
 
     protected Map<String, String> getNodeAttributes(GraphvizNode node)
     {
-        Map<String, String> attrs = new HashMap<>();
+        Map<String, String> attrs = HashMap.newHashMap(4);
 
         attrs.put("label", getNodeLabel(node));
         // remove most of the margin because the table has internal padding
@@ -148,34 +161,55 @@ public class GraphvizGrapher
     {
         String cellborder = node.getStyle() == NodeStyle.INVISIBLE ? "1" : "0";
 
-        StringBuilder html = new StringBuilder();
-        html.append("<");
-        html.append("<table cellspacing=\"0\" cellpadding=\"5\" cellborder=\"");
-        html.append(cellborder).append("\" border=\"0\">");
+        StringBuilder html = new StringBuilder(256);
+        html.append("<<table cellspacing=\"0\" cellpadding=\"5\" cellborder=\"")
+                .append(cellborder)
+                .append("\" border=\"0\"><tr><td align=\"left\" port=\"header\" bgcolor=\"")
+                .append(node.getHeaderBackgroundColor())
+                .append("\">");
 
-        html.append("<tr>").append("<td align=\"left\" port=\"header\" ");
-        html.append("bgcolor=\"" + node.getHeaderBackgroundColor() + "\">");
-
-        String subtitle = String.join("<br align=\"left\"/>", node.getSubtitles());
-        if (subtitle.length() != 0) {
-            html.append("<font color=\"").append(node.getHeaderTextColor());
-            html.append("\" point-size=\"10\">");
-            html.append(subtitle).append("<br align=\"left\"/>").append("</font>");
+        Collection<String> subtitles = node.getSubtitlesInternal();
+        if (!subtitles.isEmpty()) {
+            boolean hasSubtitleContent = subtitles.size() > 1;
+            if (!hasSubtitleContent) {
+                for (String s : subtitles) {
+                    if (!s.isEmpty()) {
+                        hasSubtitleContent = true;
+                        break;
+                    }
+                }
+            }
+            if (hasSubtitleContent) {
+                html.append("<font color=\"")
+                        .append(node.getHeaderTextColor())
+                        .append("\" point-size=\"10\">");
+                boolean first = true;
+                for (String s : subtitles) {
+                    if (!first) {
+                        html.append("<br align=\"left\"/>");
+                    }
+                    first = false;
+                    html.append(s);
+                }
+                html.append("<br align=\"left\"/></font>");
+            }
         }
 
-        html.append("<font color=\"" + node.getHeaderTextColor() + "\">");
-        html.append(htmlEscape(node.getTitle())).append("<br align=\"left\"/>");
-        html.append("</font>").append("</td>").append("</tr>");
+        html.append("<font color=\"")
+                .append(node.getHeaderTextColor())
+                .append("\">")
+                .append(htmlEscape(node.getTitle()))
+                .append("<br align=\"left\"/></font></td></tr>");
 
-        for (Map.Entry<String, String> field : node.getFields().entrySet()) {
-            html.append("<tr>");
-            html.append("<td align=\"left\" port=\"").append(htmlEscape(field.getKey())).append("\">");
-            html.append(htmlEscape(field.getValue()));
-            html.append("</td>").append("</tr>");
+        for (Map.Entry<String, String> field : node.getFieldsInternal().entrySet()) {
+            html.append("<tr><td align=\"left\" port=\"")
+                    .append(htmlEscape(field.getKey()))
+                    .append("\">")
+                    .append(htmlEscape(field.getValue()))
+                    .append("</td></tr>");
         }
 
-        html.append("</table>");
-        html.append(">");
+        html.append("</table>>");
         return html.toString();
     }
 
@@ -195,12 +229,15 @@ public class GraphvizGrapher
                         edge.getHeadPortId(),
                         edge.getHeadCompassPoint());
 
-        out.println(tailId + " -> " + headId + " " + getAttrString(attrs));
+        StringBuilder sb = new StringBuilder(128);
+        sb.append(tailId).append(" -> ").append(headId).append(' ');
+        appendAttrString(sb, attrs);
+        out.println(sb);
     }
 
     protected Map<String, String> getEdgeAttributes(GraphvizEdge edge)
     {
-        Map<String, String> attrs = new HashMap<>();
+        Map<String, String> attrs = HashMap.newHashMap(3);
 
         attrs.put("arrowhead", getArrowString(edge.getArrowHead()));
         attrs.put("arrowtail", getArrowString(edge.getArrowTail()));
@@ -209,19 +246,21 @@ public class GraphvizGrapher
         return attrs;
     }
 
-    private String getAttrString(Map<String, String> attrs)
+    private static void appendAttrString(StringBuilder sb, Map<String, String> attrs)
     {
-        List<String> attrList = new ArrayList<>();
-
+        sb.append('[');
+        boolean first = true;
         for (Entry<String, String> attr : attrs.entrySet()) {
             String value = attr.getValue();
-
             if (value != null) {
-                attrList.add(attr.getKey() + "=" + value);
+                if (!first) {
+                    sb.append(", ");
+                }
+                first = false;
+                sb.append(attr.getKey()).append('=').append(value);
             }
         }
-
-        return "[" + String.join(", ", attrList) + "]";
+        sb.append(']');
     }
 
     /**
@@ -230,33 +269,65 @@ public class GraphvizGrapher
      */
     protected String getArrowString(List<ArrowType> arrows)
     {
-        return arrows.stream().map(Object::toString).collect(joining());
+        int size = arrows.size();
+        if (size == 0) {
+            return "";
+        }
+        if (size == 1) {
+            return arrows.get(0).toString();
+        }
+        StringBuilder sb = new StringBuilder(size * 8);
+        for (int i = 0; i < size; i++) {
+            sb.append(arrows.get(i));
+        }
+        return sb.toString();
     }
 
     protected String getEdgeEndPoint(String nodeId, String portId, CompassPoint compassPoint)
     {
-        List<String> portStrings = new ArrayList<>();
-        portStrings.add(nodeId);
-
-        if (portId != null) {
-            portStrings.add(portId);
+        if (portId == null && compassPoint == null) {
+            return nodeId;
         }
-
-        if (compassPoint != null) {
-            portStrings.add(compassPoint.toString());
+        if (compassPoint == null) {
+            return nodeId + ":" + portId;
         }
-
-        return String.join(":", portStrings);
+        if (portId == null) {
+            return nodeId + ":" + compassPoint;
+        }
+        return nodeId + ":" + portId + ":" + compassPoint;
     }
 
     protected String htmlEscape(String str)
     {
-        return str.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        int len = str.length();
+        int first = -1;
+        for (int i = 0; i < len; i++) {
+            char c = str.charAt(i);
+            if (c == '&' || c == '<' || c == '>') {
+                first = i;
+                break;
+            }
+        }
+        if (first < 0) {
+            return str;
+        }
+        StringBuilder sb = new StringBuilder(len + 16);
+        sb.append(str, 0, first);
+        for (int i = first; i < len; i++) {
+            char c = str.charAt(i);
+            switch (c) {
+                case '&' -> sb.append("&amp;");
+                case '<' -> sb.append("&lt;");
+                case '>' -> sb.append("&gt;");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
     }
 
     protected List<String> htmlEscape(List<String> elements)
     {
-        List<String> escaped = new ArrayList<>();
+        List<String> escaped = new ArrayList<>(elements.size());
         for (String element : elements) {
             escaped.add(htmlEscape(element));
         }
@@ -303,10 +374,6 @@ public class GraphvizGrapher
         GraphvizNode gnode = new GraphvizNode(nodeId);
         gnode.setStyle(NodeStyle.SOLID);
 
-        gnode.setHeaderBackgroundColor("#000000");
-        gnode.setHeaderTextColor("#ffffff");
-        gnode.setTitle(nameFactory.getClassName(nodeId.getKey()));
-
         gnode.addSubtitle(0, nameFactory.getSourceName(node.getSource()));
 
         gnode.setHeaderBackgroundColor("#aaaaaa");
@@ -331,7 +398,7 @@ public class GraphvizGrapher
         else {
             gedge.setTailPortId(portIdFactory.getPortId(fromPoint.getMember()));
         }
-        gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL));
+        gedge.setArrowHead(GraphvizEdge.ARROW_NORMAL);
         gedge.setTailCompassPoint(CompassPoint.EAST);
 
         edges.add(gedge);
@@ -343,9 +410,9 @@ public class GraphvizGrapher
         GraphvizEdge gedge = new GraphvizEdge(edge.getFromId(), edge.getToId());
         gedge.setStyle(EdgeStyle.DASHED);
         switch (edge.getType()) {
-            case NORMAL -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN));
-            case PROVIDER -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.NORMAL_OPEN));
-            case CONVERTED_CONSTANT -> gedge.setArrowHead(ImmutableList.of(ArrowType.NORMAL_OPEN, ArrowType.DOT_OPEN));
+            case NORMAL -> gedge.setArrowHead(ARROW_NORMAL_OPEN);
+            case PROVIDER -> gedge.setArrowHead(ARROW_PROVIDER);
+            case CONVERTED_CONSTANT -> gedge.setArrowHead(ARROW_CONVERTED_CONSTANT);
         }
 
         edges.add(gedge);

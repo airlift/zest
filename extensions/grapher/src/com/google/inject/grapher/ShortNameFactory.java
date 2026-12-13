@@ -27,8 +27,6 @@ import java.lang.annotation.Annotation;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Reasonable implementation for {@link NameFactory}. Mostly takes various {@link
@@ -138,13 +136,17 @@ public class ShortNameFactory
 
     protected String getMethodString(Method method)
     {
-        List<String> paramStrings = new ArrayList<>();
-        for (Class<?> paramType : method.getParameterTypes()) {
-            paramStrings.add(paramType.getSimpleName());
+        Class<?>[] paramTypes = method.getParameterTypes();
+        StringBuilder sb = new StringBuilder();
+        sb.append('#').append(method.getName()).append('(');
+        for (int i = 0; i < paramTypes.length; i++) {
+            if (i > 0) {
+                sb.append(", ");
+            }
+            sb.append(paramTypes[i].getSimpleName());
         }
-
-        String paramString = String.join(", ", paramStrings);
-        return "#" + method.getName() + "(" + paramString + ")";
+        sb.append(')');
+        return sb.toString();
     }
 
     /**
@@ -153,6 +155,59 @@ public class ShortNameFactory
      */
     private String stripPackages(String str)
     {
-        return str.replaceAll("(^|[< .\\(])([a-z0-9]+\\.)*", "$1");
+        int len = str.length();
+        if (str.indexOf('.') < 0) {
+            return str;
+        }
+        StringBuilder sb = null;
+        int copyFrom = 0;
+        int i = 0;
+        boolean atBoundary = true;
+        while (i < len) {
+            if (atBoundary) {
+                int skipEnd = skipLowercaseSegments(str, i, len);
+                if (skipEnd > i) {
+                    if (sb == null) {
+                        sb = new StringBuilder(len);
+                    }
+                    sb.append(str, copyFrom, i);
+                    i = skipEnd;
+                    copyFrom = i;
+                    atBoundary = false;
+                    continue;
+                }
+            }
+            char c = str.charAt(i++);
+            atBoundary = c == '<' || c == ' ' || c == '.' || c == '(';
+        }
+        if (sb == null) {
+            return str;
+        }
+        sb.append(str, copyFrom, len);
+        return sb.toString();
+    }
+
+    private static int skipLowercaseSegments(String str, int start, int len)
+    {
+        int pos = start;
+        while (pos < len) {
+            int seg = pos;
+            while (seg < len) {
+                char c = str.charAt(seg);
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                    seg++;
+                }
+                else {
+                    break;
+                }
+            }
+            if (seg > pos && seg < len && str.charAt(seg) == '.') {
+                pos = seg + 1;
+            }
+            else {
+                break;
+            }
+        }
+        return pos;
     }
 }

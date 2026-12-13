@@ -215,6 +215,17 @@ public class ShortNameFactoryTest
         assertEquals("#provideInteger(String)", nameFactory.getInstanceName(methodHolder.get(0)), "Method provider should pretty print as the method signature");
     }
 
+    @Test
+    public void testStripPackagesEdgeCases()
+    {
+        assertEquals("Simple", nameFactory.getSourceName("Simple"));
+        assertEquals("Bar<List<Baz>>", nameFactory.getSourceName("com.a1.Bar<java.util.List<org.b2.Baz>>"));
+        assertEquals(".D", nameFactory.getSourceName("a.b..c.D"));
+        assertEquals("foo_bar.Baz", nameFactory.getSourceName("com.foo_bar.Baz"));
+        assertEquals("Foo.Baz", nameFactory.getSourceName("Foo.bar.Baz"));
+        assertEquals("fn(Arg1, Arg2)", nameFactory.getSourceName("pkg.fn(a.b.Arg1, c.d.Arg2)"));
+    }
+
     private static class ProvidingModule
             extends AbstractModule
     {

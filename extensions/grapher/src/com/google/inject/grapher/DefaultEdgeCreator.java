@@ -16,7 +16,6 @@
 
 package com.google.inject.grapher;
 
-import com.google.common.collect.ImmutableList;
 import com.google.inject.Binding;
 import com.google.inject.spi.ConstructorBinding;
 import com.google.inject.spi.ConvertedConstantBinding;
@@ -44,10 +43,11 @@ final class DefaultEdgeCreator
     @Override
     public Iterable<Edge> getEdges(Iterable<Binding<?>> bindings)
     {
-        List<Edge> edges = new ArrayList<>();
-        EdgeVisitor visitor = new EdgeVisitor();
+        List<Edge> edges =
+                bindings instanceof Collection<?> c ? new ArrayList<>(c.size() * 2) : new ArrayList<>();
+        EdgeVisitor visitor = new EdgeVisitor(edges);
         for (Binding<?> binding : bindings) {
-            edges.addAll(binding.acceptTargetVisitor(visitor));
+            binding.acceptTargetVisitor(visitor);
         }
         return edges;
     }
@@ -56,25 +56,30 @@ final class DefaultEdgeCreator
      * {@link BindingTargetVisitor} that adds edges to the graph based on the visited {@link Binding}.
      */
     private static final class EdgeVisitor
-            extends DefaultBindingTargetVisitor<Object, Collection<Edge>>
+            extends DefaultBindingTargetVisitor<Object, Void>
     {
+        private final List<Edge> edges;
+
+        EdgeVisitor(List<Edge> edges)
+        {
+            this.edges = edges;
+        }
+
         /**
-         * Returns a dependency edge for each {@link Dependency} in the binding. These will be from the
+         * Adds a dependency edge for each {@link Dependency} in the binding. These will be from the
          * given node ID to the {@link Dependency}'s {@link Key}.
          *
          * @param nodeId ID of the node that should be the tail of the dependency edges
          * @param binding {@link Binding} for the dependencies
          */
-        private <T extends Binding<?> & HasDependencies> Collection<Edge> newDependencyEdges(
+        private <T extends Binding<?> & HasDependencies> void addDependencyEdges(
                 NodeId nodeId,
                 T binding)
         {
-            ImmutableList.Builder<Edge> builder = ImmutableList.builder();
             for (Dependency<?> dependency : binding.getDependencies()) {
                 NodeId to = NodeId.newTypeId(dependency.getKey());
-                builder.add(new DependencyEdge(nodeId, to, dependency.getInjectionPoint()));
+                edges.add(new DependencyEdge(nodeId, to, dependency.getInjectionPoint()));
             }
-            return builder.build();
         }
 
         /**
@@ -82,9 +87,10 @@ final class DefaultEdgeCreator
          * satisfy injection requests.
          */
         @Override
-        public Collection<Edge> visit(ConstructorBinding<?> binding)
+        public Void visit(ConstructorBinding<?> binding)
         {
-            return newDependencyEdges(NodeId.newTypeId(binding.getKey()), binding);
+            addDependencyEdges(NodeId.newTypeId(binding.getKey()), binding);
+            return null;
         }
 
         /**
@@ -93,13 +99,14 @@ final class DefaultEdgeCreator
          * will be of a {@link String} with the same annotation.
          */
         @Override
-        public Collection<Edge> visit(ConvertedConstantBinding<?> binding)
+        public Void visit(ConvertedConstantBinding<?> binding)
         {
-            return ImmutableList.<Edge>of(
+            edges.add(
                     new BindingEdge(
                             NodeId.newTypeId(binding.getKey()),
                             NodeId.newTypeId(binding.getSourceKey()),
                             BindingEdge.Type.CONVERTED_CONSTANT));
+            return null;
         }
 
         /**
@@ -109,16 +116,16 @@ final class DefaultEdgeCreator
          * interface.
          */
         @Override
-        public Collection<Edge> visit(InstanceBinding<?> binding)
+        public Void visit(InstanceBinding<?> binding)
         {
-            return new ImmutableList.Builder<Edge>()
-                    .add(
-                            new BindingEdge(
-                                    NodeId.newTypeId(binding.getKey()),
-                                    NodeId.newInstanceId(binding.getKey()),
-                                    BindingEdge.Type.NORMAL))
-                    .addAll(newDependencyEdges(NodeId.newInstanceId(binding.getKey()), binding))
-                    .build();
+            NodeId instanceId = NodeId.newInstanceId(binding.getKey());
+            edges.add(
+                    new BindingEdge(
+                            NodeId.newTypeId(binding.getKey()),
+                            instanceId,
+                            BindingEdge.Type.NORMAL));
+            addDependencyEdges(instanceId, binding);
+            return null;
         }
 
         /**
@@ -127,13 +134,14 @@ final class DefaultEdgeCreator
          * interface node to the node of the implementing class.
          */
         @Override
-        public Collection<Edge> visit(LinkedKeyBinding<?> binding)
+        public Void visit(LinkedKeyBinding<?> binding)
         {
-            return ImmutableList.<Edge>of(
+            edges.add(
                     new BindingEdge(
                             NodeId.newTypeId(binding.getKey()),
                             NodeId.newTypeId(binding.getLinkedKey()),
                             BindingEdge.Type.NORMAL));
+            return null;
         }
 
         /**
@@ -141,13 +149,14 @@ final class DefaultEdgeCreator
          * InjectionPoint} for the {@link Provider} interface.
          */
         @Override
-        public Collection<Edge> visit(ProviderBinding<?> binding)
+        public Void visit(ProviderBinding<?> binding)
         {
-            return ImmutableList.<Edge>of(
+            edges.add(
                     new BindingEdge(
                             NodeId.newTypeId(binding.getKey()),
                             NodeId.newTypeId(binding.getProvidedKey()),
                             BindingEdge.Type.PROVIDER));
+            return null;
         }
 
         /**
@@ -155,16 +164,16 @@ final class DefaultEdgeCreator
          * BindingEdge.Type#PROVIDER}.
          */
         @Override
-        public Collection<Edge> visit(ProviderInstanceBinding<?> binding)
+        public Void visit(ProviderInstanceBinding<?> binding)
         {
-            return new ImmutableList.Builder<Edge>()
-                    .add(
-                            new BindingEdge(
-                                    NodeId.newTypeId(binding.getKey()),
-                                    NodeId.newInstanceId(binding.getKey()),
-                                    BindingEdge.Type.PROVIDER))
-                    .addAll(newDependencyEdges(NodeId.newInstanceId(binding.getKey()), binding))
-                    .build();
+            NodeId instanceId = NodeId.newInstanceId(binding.getKey());
+            edges.add(
+                    new BindingEdge(
+                            NodeId.newTypeId(binding.getKey()),
+                            instanceId,
+                            BindingEdge.Type.PROVIDER));
+            addDependencyEdges(instanceId, binding);
+            return null;
         }
 
         /**
@@ -172,19 +181,20 @@ final class DefaultEdgeCreator
          * BindingEdge.Type#PROVIDER}.
          */
         @Override
-        public Collection<Edge> visit(ProviderKeyBinding<?> binding)
+        public Void visit(ProviderKeyBinding<?> binding)
         {
-            return ImmutableList.<Edge>of(
+            edges.add(
                     new BindingEdge(
                             NodeId.newTypeId(binding.getKey()),
                             NodeId.newTypeId(binding.getProviderKey()),
                             BindingEdge.Type.PROVIDER));
+            return null;
         }
 
         @Override
-        public Collection<Edge> visitOther(Binding<?> binding)
+        public Void visitOther(Binding<?> binding)
         {
-            return ImmutableList.of();
+            return null;
         }
     }
 }

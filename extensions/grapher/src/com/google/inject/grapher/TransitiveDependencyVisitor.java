@@ -46,9 +46,13 @@ public class TransitiveDependencyVisitor
 {
     private Collection<Key<?>> visitHasDependencies(HasDependencies hasDependencies)
     {
-        Set<Key<?>> dependencies = new HashSet<>();
+        Set<Dependency<?>> deps = hasDependencies.getDependencies();
+        if (deps.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        Set<Key<?>> dependencies = HashSet.newHashSet(deps.size());
 
-        for (Dependency<?> dependency : hasDependencies.getDependencies()) {
+        for (Dependency<?> dependency : deps) {
             dependencies.add(dependency.getKey());
         }
 
