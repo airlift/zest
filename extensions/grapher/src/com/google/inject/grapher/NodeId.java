@@ -50,11 +50,13 @@ public final class NodeId
 
     private final Key<?> key;
     private final NodeType nodeType;
+    private final int hashCode;
 
     private NodeId(Key<?> key, NodeType nodeType)
     {
         this.key = key;
         this.nodeType = nodeType;
+        this.hashCode = 31 * Objects.hashCode(key) + Objects.hashCode(nodeType);
     }
 
     public static NodeId newTypeId(Key<?> key)
@@ -75,17 +77,21 @@ public final class NodeId
     @Override
     public int hashCode()
     {
-        return Objects.hash(key, nodeType);
+        return hashCode;
     }
 
     @Override
     public boolean equals(Object obj)
     {
-        if (obj == null || !(obj.getClass().equals(NodeId.class))) {
+        if (this == obj) {
+            return true;
+        }
+        if (!(obj instanceof NodeId other)) {
             return false;
         }
-        NodeId other = (NodeId) obj;
-        return Objects.equals(key, other.key) && Objects.equals(nodeType, other.nodeType);
+        return hashCode == other.hashCode
+                && nodeType == other.nodeType
+                && Objects.equals(key, other.key);
     }
 
     @Override

@@ -23,10 +23,11 @@ import com.google.inject.Injector;
 import com.google.inject.Key;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -182,10 +183,9 @@ public abstract class AbstractInjectorGrapher
         for (Node node : nodes) {
             NodeId originalId = node.getId();
             NodeId resolvedId = resolveAlias(aliases, originalId);
-            node = node.copy(resolvedId);
 
             // Only render nodes that aren't aliased to some other node.
-            if (resolvedId.equals(originalId)) {
+            if (resolvedId == originalId || resolvedId.equals(originalId)) {
                 if (node instanceof InterfaceNode) {
                     newInterfaceNode((InterfaceNode) node);
                 }
@@ -203,9 +203,14 @@ public abstract class AbstractInjectorGrapher
             throws IOException
     {
         for (Edge edge : edges) {
-            edge =
-                    edge.copy(resolveAlias(aliases, edge.getFromId()), resolveAlias(aliases, edge.getToId()));
-            if (!edge.getFromId().equals(edge.getToId())) {
+            NodeId fromId = edge.getFromId();
+            NodeId toId = edge.getToId();
+            NodeId resolvedFrom = resolveAlias(aliases, fromId);
+            NodeId resolvedTo = resolveAlias(aliases, toId);
+            if (!resolvedFrom.equals(resolvedTo)) {
+                if (resolvedFrom != fromId || resolvedTo != toId) {
+                    edge = edge.copy(resolvedFrom, resolvedTo);
+                }
                 if (edge instanceof BindingEdge) {
                     newBindingEdge((BindingEdge) edge);
                 }
@@ -228,22 +233,24 @@ public abstract class AbstractInjectorGrapher
     private Map<NodeId, NodeId> resolveAliases(Iterable<Alias> aliases)
     {
         Map<NodeId, NodeId> resolved = new HashMap<>();
-        SetMultimap<NodeId, NodeId> inverse = HashMultimap.create();
+        SetMultimap<NodeId, NodeId> inverse = null;
 
         for (Alias alias : aliases) {
+            if (inverse == null) {
+                inverse = HashMultimap.create();
+            }
             NodeId from = alias.getFromId();
             NodeId to = alias.getToId();
-            if (resolved.containsKey(to)) {
-                to = resolved.get(to);
+            NodeId transitiveTo = resolved.get(to);
+            if (transitiveTo != null) {
+                to = transitiveTo;
             }
             resolved.put(from, to);
             inverse.put(to, from);
 
-            Set<NodeId> prev = inverse.get(from);
-            if (prev != null) {
+            if (inverse.containsKey(from)) {
+                Set<NodeId> prev = inverse.removeAll(from);
                 for (NodeId id : prev) {
-                    resolved.remove(id);
-                    inverse.remove(from, id);
                     resolved.put(id, to);
                     inverse.put(to, id);
                 }
@@ -258,21 +265,28 @@ public abstract class AbstractInjectorGrapher
      */
     private Iterable<Binding<?>> getBindings(Injector injector, Set<Key<?>> root)
     {
-        Set<Key<?>> keys = new HashSet<>(root);
-        Set<Key<?>> visitedKeys = new HashSet<>();
-        List<Binding<?>> bindings = new ArrayList<>();
+        Map<Key<?>, Binding<?>> allBindings = injector.getAllBindings();
+        Deque<Key<?>> queue = new ArrayDeque<>(root.size());
+        Set<Key<?>> visitedKeys = HashSet.newHashSet(Math.max(root.size(), allBindings.size()));
+        for (Key<?> key : root) {
+            if (visitedKeys.add(key)) {
+                queue.addLast(key);
+            }
+        }
+        List<Binding<?>> bindings = new ArrayList<>(Math.max(root.size(), allBindings.size()));
         TransitiveDependencyVisitor keyVisitor = new TransitiveDependencyVisitor();
 
-        while (!keys.isEmpty()) {
-            Iterator<Key<?>> iterator = keys.iterator();
-            Key<?> key = iterator.next();
-            iterator.remove();
-
-            if (!visitedKeys.contains(key)) {
-                Binding<?> binding = injector.getBinding(key);
-                bindings.add(binding);
-                visitedKeys.add(key);
-                keys.addAll(binding.acceptTargetVisitor(keyVisitor));
+        while (!queue.isEmpty()) {
+            Key<?> key = queue.pollFirst();
+            Binding<?> binding = allBindings.get(key);
+            if (binding == null) {
+                binding = injector.getBinding(key);
+            }
+            bindings.add(binding);
+            for (Key<?> depKey : binding.acceptTargetVisitor(keyVisitor)) {
+                if (visitedKeys.add(depKey)) {
+                    queue.addLast(depKey);
+                }
             }
         }
         return bindings;
