@@ -17,6 +17,7 @@
 package com.google.inject.internal;
 
 import com.google.errorprone.annotations.Keep;
+import com.google.errorprone.annotations.concurrent.LazyInit;
 import com.google.inject.spi.Dependency;
 import jakarta.inject.Provider;
 import org.jspecify.annotations.Nullable;
@@ -38,6 +39,16 @@ abstract class ProviderInternalFactory<T>
     protected final Object source;
     private final int circularFactoryId;
 
+    /**
+     * Monomorphic cache of the most recently validated concrete return class when {@link
+     * #providedRawType} is an interface or supertype. Written strictly after {@code
+     * providedRawType.isInstance(t)} succeeds; benign data races are safe under JLS 17.7 (atomic
+     * reference reads and writes) and JLS 17.5 (immutable {@link Class} instances), and a stale read
+     * merely falls through to {@link #validateReturnTypeSlow}.
+     */
+    @LazyInit
+    private Class<?> cachedValidClass;
+
     ProviderInternalFactory(Class<?> providedRawType, Object source, int circularFactoryId)
     {
         this.providedRawType = providedRawType;
@@ -52,15 +63,35 @@ abstract class ProviderInternalFactory<T>
             @Nullable ProvisionListenerStackCallback<T> provisionCallback)
             throws InternalProvisionException
     {
-        @SuppressWarnings("unchecked")
+        @SuppressWarnings("unchecked") // tryStartConstruction returns a circular proxy for T
         T result = (T) context.tryStartConstruction(circularFactoryId, dependency);
         if (result != null) {
             // We have a circular reference between bindings. Return a proxy.
             return result;
         }
-        // Optimization: Don't go through the callback stack if no one's listening.
-        if (provisionCallback == null) {
-            return provision(provider, context, dependency);
+        else if (provisionCallback == null) {
+            // Fast path: inline provision() directly when no provision listeners are registered to avoid
+            // the extra stack frame and inline depth on every Provider.get() call.
+            T t = null;
+            try {
+                t = provider.get();
+            }
+            catch (RuntimeException e) {
+                throw InternalProvisionException.errorInProvider(e).addSource(source);
+            }
+            finally {
+                context.finishConstruction(circularFactoryId, t);
+            }
+            if (t == null) {
+                if (!dependency.isNullable()) {
+                    InternalProvisionException.onNullInjectedIntoNonNullableDependency(source, dependency);
+                }
+                return null;
+            }
+            else {
+                validateReturnType(t);
+                return t;
+            }
         }
         else {
             return provisionCallback.provision(
@@ -200,10 +231,9 @@ abstract class ProviderInternalFactory<T>
     }
 
     /**
-     * Provisions a new instance. Subclasses should override this to catch exceptions and rethrow as
-     * ErrorsExceptions.
+     * Provisions a new instance inside a provision listener callback.
      */
-    protected T provision(
+    private T provision(
             Provider<? extends T> provider,
             InternalContext context,
             Dependency<?> dependency)
@@ -219,23 +249,55 @@ abstract class ProviderInternalFactory<T>
         finally {
             context.finishConstruction(circularFactoryId, t);
         }
-        if (t == null && !dependency.isNullable()) {
-            InternalProvisionException.onNullInjectedIntoNonNullableDependency(source, dependency);
+        if (t == null) {
+            if (!dependency.isNullable()) {
+                InternalProvisionException.onNullInjectedIntoNonNullableDependency(source, dependency);
+            }
+            return null;
         }
-        validateReturnType(t);
-        return t;
+        else {
+            validateReturnType(t);
+            return t;
+        }
     }
 
-    protected void validateReturnType(T t)
+    /**
+     * Validates that a non-null provided value is an instance of {@link #providedRawType}, using fast
+     * identity checks against {@link #providedRawType}, {@link Object}, and the monomorphic {@link
+     * #cachedValidClass} cache before falling back to {@link Class#isInstance}.
+     */
+    private void validateReturnType(T t)
             throws InternalProvisionException
     {
-        if (t != null && !providedRawType.isInstance(t)) {
-            // Historically this was surfaced as a ProvisionException embedding a
-            // ClassCastException, so we keep that behavior. (Maybe one day we can
-            // shift it to an explicit error without the inner ClassCastException.
-            throw InternalProvisionException.errorInProvider(
-                            new ClassCastException("Cannot cast " + t.getClass() + " to " + providedRawType))
-                    .addSource(source);
+        Class<?> rawType = providedRawType;
+        Class<?> actualClass = t.getClass();
+        if (actualClass != rawType && rawType != Object.class && actualClass != cachedValidClass) {
+            validateReturnTypeSlow(t, rawType, actualClass);
         }
+    }
+
+    private void validateReturnTypeSlow(T t, Class<?> rawType, Class<?> actualClass)
+            throws InternalProvisionException
+    {
+        if (!rawType.isInstance(t)) {
+            throw invalidReturnTypeException(actualClass, rawType);
+        }
+        cachedValidClass = actualClass;
+    }
+
+    /**
+     * Returns the {@link InternalProvisionException} thrown when a provider returns an instance of
+     * {@code actualClass} that is not assignable to {@code rawType}.
+     */
+    protected InternalProvisionException invalidReturnTypeException(
+            Class<?> actualClass,
+            Class<?> rawType)
+    {
+        // Historically this was surfaced as a ProvisionException embedding a
+        // ClassCastException, so we keep that behavior. (Maybe one day we can
+        // shift it to an explicit error without the inner ClassCastException.)
+        return InternalProvisionException.errorInProvider(
+                        new ClassCastException("Cannot cast " + actualClass + " to " + rawType))
+                .addSource(source);
     }
 }

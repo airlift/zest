@@ -17,8 +17,10 @@
 package com.google.inject.internal;
 
 import com.google.inject.Key;
+import com.google.inject.Provider;
 import com.google.inject.internal.InjectorImpl.JitLimitation;
 import com.google.inject.spi.Dependency;
+import org.jspecify.annotations.Nullable;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 
@@ -58,6 +60,31 @@ final class FactoryProxy<T>
         }
     }
 
+    @Nullable
+    @Override
+    InternalFactory<? extends T> getDelegatedTarget()
+    {
+        return targetFactory;
+    }
+
+    @Override
+    Object getDelegatedHopSource()
+    {
+        return targetKey;
+    }
+
+    @Override
+    Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency)
+    {
+        return makeDelegatingProvider(this, injector, dependency);
+    }
+
+    @Override
+    Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key)
+    {
+        return makeDelegatingProvider(this, injector, key);
+    }
+
     @Override
     public T get(InternalContext context, Dependency<?> dependency, boolean linked)
             throws InternalProvisionException
@@ -67,6 +94,22 @@ final class FactoryProxy<T>
         }
         catch (InternalProvisionException ipe) {
             throw ipe.addSource(targetKey);
+        }
+    }
+
+    @Override
+    @Nullable
+    Object getConstantValueIfAvailable(int remainingHops)
+    {
+        if (remainingHops <= 0) {
+            return NOT_CONSTANT;
+        }
+        InternalFactory<? extends T> target = targetFactory;
+        if (target == null) {
+            return null;
+        }
+        else {
+            return target.getConstantValueIfAvailable(remainingHops - 1);
         }
     }
 

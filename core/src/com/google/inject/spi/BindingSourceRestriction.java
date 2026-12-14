@@ -2,6 +2,7 @@ package com.google.inject.spi;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binding;
 import com.google.inject.Key;
@@ -321,7 +322,7 @@ public final class BindingSourceRestriction
             @Override
             public ImmutableSet<Class<? extends Annotation>> getPermits(ElementSource elementSource)
             {
-                return modulePermits.get(elementSource.moduleSource);
+                return modulePermits.getOrDefault(elementSource.moduleSource, ImmutableSet.of());
             }
 
             @Override
@@ -331,14 +332,15 @@ public final class BindingSourceRestriction
             }
         }
 
-        final Map<ModuleSource, ImmutableSet<Class<? extends Annotation>>> modulePermits =
-                new HashMap<>();
+        // Lazily allocated only when a module carries permits, and nulled in finish() so a leaked
+        // RecordingBinder cannot keep ModuleSource keys alive after PermitMap.clear().
+        Map<ModuleSource, ImmutableSet<Class<? extends Annotation>>> modulePermits;
         // Maintains the permits on the current module installation path.
         ImmutableSet<Class<? extends Annotation>> currentModulePermits = ImmutableSet.of();
         // Stack tracking the currentModulePermits during module traversal.
         final Deque<ImmutableSet<Class<? extends Annotation>>> modulePermitsStack = new ArrayDeque<>();
 
-        final PermitMapImpl permitMap = new PermitMapImpl();
+        private PermitMapImpl permitMap = new PermitMapImpl();
 
         /**
          * Returns a possibly unfinished map. The map should only be used after the construction is
@@ -356,7 +358,10 @@ public final class BindingSourceRestriction
          */
         void restoreCurrentModulePermits(ModuleSource moduleSource)
         {
-            currentModulePermits = modulePermits.get(moduleSource);
+            currentModulePermits =
+                    modulePermits == null
+                            ? ImmutableSet.of()
+                            : modulePermits.getOrDefault(moduleSource, ImmutableSet.of());
         }
 
         /**
@@ -375,7 +380,12 @@ public final class BindingSourceRestriction
                                 .addAll(modulePermitAnnotations)
                                 .build();
             }
-            modulePermits.put(moduleSource, currentModulePermits);
+            if (!currentModulePermits.isEmpty()) {
+                if (modulePermits == null) {
+                    modulePermits = new HashMap<>();
+                }
+                modulePermits.put(moduleSource, currentModulePermits);
+            }
         }
 
         /**
@@ -388,11 +398,17 @@ public final class BindingSourceRestriction
         }
 
         /**
-         * Finishes the {@link PermitMap}. Called by the Binder when all modules are installed.
+         * Finishes the {@link PermitMap} and clears construction-time references so a leaked Binder
+         * cannot retain {@link ModuleSource} entries after enforcement clears the map. Called by the
+         * Binder when all modules are installed.
          */
         void finish()
         {
-            permitMap.modulePermits = modulePermits;
+            permitMap.modulePermits = modulePermits == null ? ImmutableMap.of() : modulePermits;
+            permitMap = null;
+            modulePermits = null;
+            currentModulePermits = null;
+            modulePermitsStack.clear();
         }
 
         @VisibleForTesting

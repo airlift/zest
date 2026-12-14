@@ -65,7 +65,10 @@ final class SingleFieldInjector
             throws InternalProvisionException
     {
         try {
-            Object value = factory.get(context, dependency, /* linked= */ false);
+            Object value = InternalFactory.peekInvariantValue(factory);
+            if (value == null) {
+                value = factory.get(context, dependency, /* linked= */ false);
+            }
             field.set(o, value);
         }
         catch (InternalProvisionException e) {

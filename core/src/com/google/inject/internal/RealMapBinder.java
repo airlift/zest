@@ -10,6 +10,7 @@ import com.google.common.collect.Multimap;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
 import com.google.errorprone.annotations.Keep;
+import com.google.errorprone.annotations.concurrent.LazyInit;
 import com.google.inject.Binder;
 import com.google.inject.Binding;
 import com.google.inject.Injector;
@@ -28,6 +29,7 @@ import com.google.inject.spi.Element;
 import com.google.inject.spi.ProviderInstanceBinding;
 import com.google.inject.spi.ProviderWithExtensionVisitor;
 import com.google.inject.util.Types;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
@@ -240,6 +242,39 @@ public final class RealMapBinder<K, V>
     }
 
     /**
+     * Builds the SPI dependency set for single-value map providers.
+     */
+    private static <V> ImmutableSet<Dependency<?>> buildDependencies(
+            Collection<Binding<V>> bindings,
+            boolean asProviders)
+    {
+        ImmutableSet.Builder<Dependency<?>> builder =
+                ImmutableSet.builderWithExpectedSize(bindings.size());
+        for (Binding<V> binding : bindings) {
+            Key<?> key = asProviders ? getKeyOfProvider(binding.getKey()) : binding.getKey();
+            builder.add(Dependency.get(key));
+        }
+        return builder.build();
+    }
+
+    /**
+     * Builds the SPI dependency set for multimap providers.
+     */
+    private static <K, V> ImmutableSet<Dependency<?>> buildMultimapDependencies(
+            Map<K, Set<Binding<V>>> multimapBindings,
+            boolean asProviders)
+    {
+        ImmutableSet.Builder<Dependency<?>> builder = ImmutableSet.builder();
+        for (Set<Binding<V>> bindings : multimapBindings.values()) {
+            for (Binding<V> binding : bindings) {
+                Key<?> key = asProviders ? getKeyOfProvider(binding.getKey()) : binding.getKey();
+                builder.add(Dependency.get(key));
+            }
+        }
+        return builder.build();
+    }
+
+    /**
      * Given a {@code Key<T>} will return a {@code Key<Provider<T>>}.
      */
     @SuppressWarnings("unchecked")
@@ -297,7 +332,8 @@ public final class RealMapBinder<K, V>
             Key<Map<K, V>> mapKey,
             RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder)
     {
-        this.bindingSelection = new BindingSelection<>(keyType, valueType, mapKey, entrySetBinder);
+        this.bindingSelection =
+                new BindingSelection<>(keyType, valueType, mapKey, entrySetBinder.getBindingSelection());
         this.binder = binder;
         this.entrySetBinder = entrySetBinder;
     }
@@ -316,13 +352,13 @@ public final class RealMapBinder<K, V>
     {
         checkNotNull(key, "key");
         checkConfiguration(!bindingSelection.isInitialized(), "MapBinder was already initialized");
-        RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder =
-                bindingSelection.getEntrySetBinder();
 
         Key<V> valueKey =
                 Key.get(bindingSelection.getValueType(),
                         new RealElement(
-                                entrySetBinder.getSetName(), MAPBINDER, bindingSelection.getKeyType().toString()));
+                                bindingSelection.getEntrySetSelection().getSetName(),
+                                MAPBINDER,
+                                bindingSelection.getKeyType().toString()));
         entrySetBinder.addBinding().toProvider(new ProviderMapEntry<K, V>(key, valueKey));
         return valueKey;
     }
@@ -343,16 +379,13 @@ public final class RealMapBinder<K, V>
         checkConfiguration(!bindingSelection.isInitialized(), "MapBinder was already initialized");
 
         // Binds a Map<K, Provider<V>>
-        binder
-                .bind(bindingSelection.getProviderMapKey())
-                .toProvider(new RealProviderMapProvider<>(bindingSelection));
+        Key<Map<K, Provider<V>>> providerMapKey = bindingSelection.getProviderMapKey();
+        binder.bind(providerMapKey).toProvider(new RealProviderMapProvider<>(bindingSelection));
 
         // The map this exposes is internally an ImmutableMap, so it's OK to massage
         // the guice Provider to jakarta Provider in the value (since Guice provider
         // implements jakarta Provider).
-        binder
-                .bind(bindingSelection.getJakartaProviderMapKey())
-                .to((Key) bindingSelection.getProviderMapKey());
+        binder.bind(bindingSelection.getJakartaProviderMapKey()).to((Key) providerMapKey);
 
         // Bind Map<K, V> to the provider w/ extension support.
         binder
@@ -367,7 +400,7 @@ public final class RealMapBinder<K, V>
         // safe to massage the return type like this
         binder
                 .bind(bindingSelection.getEntrySetJakartaProviderKey())
-                .to((Key) bindingSelection.getEntrySetBinder().getSetKey());
+                .to((Key) bindingSelection.getEntrySetSelection().getSetKey());
     }
 
     @Override
@@ -410,19 +443,9 @@ public final class RealMapBinder<K, V>
         private final TypeLiteral<V> valueType;
         private final Key<Map<K, V>> mapKey;
 
-        // Lazily computed
-        private Key<Map<K, Provider<V>>> providerMapKey;
-        private Key<Map<K, Set<V>>> multimapKey;
-        private Key<Map<K, Set<Provider<V>>>> providerSetMultimapKey;
-        private Key<Map<K, Collection<Provider<V>>>> providerCollectionMultimapKey;
-        private Key<Map<K, ? extends V>> mapOfKeyExtendsValueKey;
-        private Key<Map<K, jakarta.inject.Provider<V>>> jakartaProviderMapKey;
-        private Key<Map<K, Set<jakarta.inject.Provider<V>>>> jakartaProviderSetMultimapKey;
-        private Key<Map<K, Collection<jakarta.inject.Provider<V>>>>
-        jakartaProviderCollectionMultimapKey;
-        private Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> entrySetJakartaProviderKey;
-
-        private final RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder;
+        // Hold only the entry-set Multibinder's BindingSelection (not RealMultibinder) so long-lived
+        // injector providers cannot retain the configuration-time Binder.
+        private final RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> entrySetSelection;
 
         private InitializationState initializationState;
 
@@ -446,12 +469,12 @@ public final class RealMapBinder<K, V>
                 TypeLiteral<K> keyType,
                 TypeLiteral<V> valueType,
                 Key<Map<K, V>> mapKey,
-                RealMultibinder<Map.Entry<K, Provider<V>>> entrySetBinder)
+                RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> entrySetSelection)
         {
             this.keyType = keyType;
             this.valueType = valueType;
             this.mapKey = mapKey;
-            this.entrySetBinder = entrySetBinder;
+            this.entrySetSelection = entrySetSelection;
             this.initializationState = InitializationState.UNINITIALIZED;
         }
 
@@ -471,11 +494,11 @@ public final class RealMapBinder<K, V>
             // one of them permits duplicates, then the map binder as a whole will permit duplicates.
             // Since permitDuplicates() may not have been called on this instance, we need to go
             // to the injector to see if permitDuplicates was set.
-            permitsDuplicates = entrySetBinder.permitsDuplicates(injector);
+            permitsDuplicates = entrySetSelection.permitsDuplicates(injector);
 
-            // We now build the Map<K, Set<Binding<V>>> from the entrySetBinder.
-            // The entrySetBinder contains all of the ProviderMapEntrys, and once
-            // we have those, it's easy to iterate through them to organize them by K.
+            // We now build the Map<K, Set<Binding<V>>> from the entry-set Multibinder's
+            // BindingSelection. It exposes all of the ProviderMapEntrys, and once we have those, it's
+            // easy to iterate through them to organize them by K.
             Map<K, ImmutableSet.Builder<Binding<V>>> bindingMultimapMutable = new LinkedHashMap<>();
             Map<K, Binding<V>> bindingMapMutable = new LinkedHashMap<>();
             SetMultimap<K, Indexer.IndexedBinding> index = HashMultimap.create();
@@ -484,10 +507,10 @@ public final class RealMapBinder<K, V>
 
             ImmutableList.Builder<Map.Entry<K, Binding<V>>> entriesBuilder = ImmutableList.builder();
 
-            // We get all of the Bindings that were put into the entrySetBinder
+            // We get all of the Bindings that were put into the entry-set Multibinder.
             for (Binding<Map.Entry<K, Provider<V>>> binding :
-                    injector.findBindingsByType(entrySetBinder.getElementTypeLiteral())) {
-                if (entrySetBinder.containsElement(binding)) {
+                    injector.findBindingsByType(entrySetSelection.getElementTypeLiteral())) {
+                if (entrySetSelection.containsElement(binding)) {
                     // Protected by findBindingByType() and the fact that all providers are added by us
                     // in addBinding(). It would theoretically be possible for someone to directly
                     // add their own binding to the entrySetBinder, but they shouldn't do that.
@@ -575,30 +598,40 @@ public final class RealMapBinder<K, V>
 
         private boolean containsElement(Element element)
         {
-            if (entrySetBinder.containsElement(element)) {
+            if (entrySetSelection.containsElement(element)) {
                 return true;
             }
+            else if (!(element instanceof Binding)) {
+                return false; // cannot match
+            }
 
-            Key<?> key;
-            if (element instanceof Binding) {
-                key = ((Binding<?>) element).getKey();
+            Key<?> key = ((Binding<?>) element).getKey();
+            if (matchesValueKey(key)) {
+                return true;
+            }
+            else if (key.getAnnotationType() != mapKey.getAnnotationType()) {
+                return false;
+            }
+
+            // Guard auxiliary-key construction by raw type so misses allocate zero Keys.
+            Class<?> rawType = key.getTypeLiteral().getRawType();
+            if (rawType == Map.class) {
+                return key.equals(mapKey)
+                        || key.equals(getProviderMapKey())
+                        || key.equals(getJakartaProviderMapKey())
+                        || key.equals(getMultimapKey())
+                        || key.equals(getProviderSetMultimapKey())
+                        || key.equals(getJakartaProviderSetMultimapKey())
+                        || key.equals(getProviderCollectionMultimapKey())
+                        || key.equals(getJakartaProviderCollectionMultimapKey())
+                        || key.equals(getMapOfKeyExtendsValueKey());
+            }
+            else if (rawType == Set.class) {
+                return key.equals(getEntrySetJakartaProviderKey());
             }
             else {
-                return false; // cannot match;
+                return false;
             }
-
-            return key.equals(getMapKey())
-                    || key.equals(getProviderMapKey())
-                    || key.equals(getJakartaProviderMapKey())
-                    || key.equals(getMultimapKey())
-                    || key.equals(getProviderSetMultimapKey())
-                    || key.equals(getJakartaProviderSetMultimapKey())
-                    || key.equals(getProviderCollectionMultimapKey())
-                    || key.equals(getJakartaProviderCollectionMultimapKey())
-                    || key.equals(entrySetBinder.getSetKey())
-                    || key.equals(getEntrySetJakartaProviderKey())
-                    || key.equals(getMapOfKeyExtendsValueKey())
-                    || matchesValueKey(key);
         }
 
         /**
@@ -607,7 +640,7 @@ public final class RealMapBinder<K, V>
         private boolean matchesValueKey(Key<?> key)
         {
             return key.getAnnotation() instanceof RealElement
-                    && ((RealElement) key.getAnnotation()).setName().equals(entrySetBinder.getSetName())
+                    && ((RealElement) key.getAnnotation()).setName().equals(entrySetSelection.getSetName())
                     && ((RealElement) key.getAnnotation()).type() == MAPBINDER
                     && ((RealElement) key.getAnnotation()).keyType().equals(keyType.toString())
                     && key.getTypeLiteral().equals(valueType);
@@ -615,97 +648,51 @@ public final class RealMapBinder<K, V>
 
         private Key<Map<K, Provider<V>>> getProviderMapKey()
         {
-            Key<Map<K, Provider<V>>> local = providerMapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfProviderOf(keyType, valueType));
-                providerMapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfProviderOf(keyType, valueType));
         }
 
         private Key<Map<K, jakarta.inject.Provider<V>>> getJakartaProviderMapKey()
         {
-            Key<Map<K, jakarta.inject.Provider<V>>> local = jakartaProviderMapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfJakartaProviderOf(keyType, valueType));
-                jakartaProviderMapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfJakartaProviderOf(keyType, valueType));
         }
 
         private Key<Map<K, Set<V>>> getMultimapKey()
         {
-            Key<Map<K, Set<V>>> local = multimapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOf(keyType, setOf(valueType)));
-                multimapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOf(keyType, setOf(valueType)));
         }
 
         private Key<Map<K, Set<Provider<V>>>> getProviderSetMultimapKey()
         {
-            Key<Map<K, Set<Provider<V>>>> local = providerSetMultimapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfSetOfProviderOf(keyType, valueType));
-                providerSetMultimapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfSetOfProviderOf(keyType, valueType));
         }
 
         private Key<Map<K, Set<jakarta.inject.Provider<V>>>> getJakartaProviderSetMultimapKey()
         {
-            Key<Map<K, Set<jakarta.inject.Provider<V>>>> local = jakartaProviderSetMultimapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfSetOfJakartaProviderOf(keyType, valueType));
-                jakartaProviderSetMultimapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfSetOfJakartaProviderOf(keyType, valueType));
         }
 
         private Key<Map<K, Collection<Provider<V>>>> getProviderCollectionMultimapKey()
         {
-            Key<Map<K, Collection<Provider<V>>>> local = providerCollectionMultimapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfCollectionOfProviderOf(keyType, valueType));
-                providerCollectionMultimapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfCollectionOfProviderOf(keyType, valueType));
         }
 
         private Key<Map<K, Collection<jakarta.inject.Provider<V>>>>
         getJakartaProviderCollectionMultimapKey()
         {
-            Key<Map<K, Collection<jakarta.inject.Provider<V>>>> local =
-                    jakartaProviderCollectionMultimapKey;
-            if (local == null) {
-                local = mapKey.ofType(mapOfCollectionOfJakartaProviderOf(keyType, valueType));
-                jakartaProviderCollectionMultimapKey = local;
-            }
-            return local;
+            return mapKey.ofType(mapOfCollectionOfJakartaProviderOf(keyType, valueType));
         }
 
         private Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> getEntrySetJakartaProviderKey()
         {
-            Key<Set<Map.Entry<K, jakarta.inject.Provider<V>>>> local = entrySetJakartaProviderKey;
-            if (local == null) {
-                local = mapKey.ofType(setOfEntryOfJakartaProviderOf(keyType, valueType));
-                entrySetJakartaProviderKey = local;
-            }
-            return local;
+            return mapKey.ofType(setOfEntryOfJakartaProviderOf(keyType, valueType));
         }
 
         @SuppressWarnings("unchecked")
         private Key<Map<K, ? extends V>> getMapOfKeyExtendsValueKey()
         {
-            Key<Map<K, ? extends V>> local = mapOfKeyExtendsValueKey;
-            if (local == null) {
-                Type extendsValue = Types.subtypeOf(valueType.getType());
-                Type mapOfKeyAndExtendsValue = Types.mapOf(keyType.getType(), extendsValue);
-                local = (Key<Map<K, ? extends V>>) mapKey.ofType(mapOfKeyAndExtendsValue);
-                mapOfKeyExtendsValueKey = local;
-            }
-            return local;
+            Type extendsValue = Types.subtypeOf(valueType.getType());
+            Type mapOfKeyAndExtendsValue = Types.mapOf(keyType.getType(), extendsValue);
+            return (Key<Map<K, ? extends V>>) mapKey.ofType(mapOfKeyAndExtendsValue);
         }
 
         private ImmutableMap<K, Binding<V>> getMapBindings()
@@ -746,9 +733,9 @@ public final class RealMapBinder<K, V>
             return mapKey;
         }
 
-        private RealMultibinder<Map.Entry<K, Provider<V>>> getEntrySetBinder()
+        private RealMultibinder.BindingSelection<Map.Entry<K, Provider<V>>> getEntrySetSelection()
         {
-            return entrySetBinder;
+            return entrySetSelection;
         }
 
         private boolean permitsDuplicates()
@@ -779,7 +766,6 @@ public final class RealMapBinder<K, V>
             extends RealMapBinderProviderWithDependencies<K, V, Map<K, Provider<V>>>
     {
         private ImmutableMap<K, Provider<V>> mapOfProviders;
-        private ImmutableSet<Dependency<?>> dependencies = RealMapBinder.MODULE_DEPENDENCIES;
 
         private RealProviderMapProvider(BindingSelection<K, V> bindingSelection)
         {
@@ -787,9 +773,11 @@ public final class RealMapBinder<K, V>
         }
 
         @Override
-        public Set<Dependency<?>> getDependencies()
+        public ImmutableSet<Dependency<?>> getDependencies()
         {
-            return dependencies;
+            return bindingSelection.isInitialized()
+                    ? buildDependencies(bindingSelection.getMapBindings().values(), /* asProviders= */ true)
+                    : RealMapBinder.MODULE_DEPENDENCIES;
         }
 
         @Override
@@ -798,15 +786,11 @@ public final class RealMapBinder<K, V>
             ImmutableMap<K, Binding<V>> mapBindings = bindingSelection.getMapBindings();
             ImmutableMap.Builder<K, Provider<V>> mapOfProvidersBuilder =
                     ImmutableMap.builderWithExpectedSize(mapBindings.size());
-            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
-                    ImmutableSet.builderWithExpectedSize(mapBindings.size());
             for (Map.Entry<K, Binding<V>> entry : mapBindings.entrySet()) {
                 mapOfProvidersBuilder.put(entry.getKey(), entry.getValue().getProvider());
-                dependenciesBuilder.add(Dependency.get(getKeyOfProvider(entry.getValue().getKey())));
             }
 
             mapOfProviders = mapOfProvidersBuilder.buildOrThrow();
-            dependencies = dependenciesBuilder.build();
         }
 
         @Override
@@ -816,9 +800,22 @@ public final class RealMapBinder<K, V>
         }
 
         @Override
-        protected Provider<Map<K, Provider<V>>> doMakeProvider(
+        boolean isInvariant(int remainingHops)
+        {
+            return provisionCallback == null && mapOfProviders != null;
+        }
+
+        @Nullable
+        @Override
+        Map<K, Provider<V>> peekCachedInvariantValue()
+        {
+            return provisionCallback == null ? mapOfProviders : null;
+        }
+
+        @Override
+        Provider<Map<K, Provider<V>>> doMakeProvider(
                 InjectorImpl injector,
-                Dependency<?> dependency)
+                Object keyOrDependency)
         {
             return InternalFactory.makeProviderFor(mapOfProviders, this);
         }
@@ -839,8 +836,6 @@ public final class RealMapBinder<K, V>
             extends RealMapBinderProviderWithDependencies<K, V, Map<K, V>>
             implements ProviderWithExtensionVisitor<Map<K, V>>, MapBinderBinding<Map<K, V>>
     {
-        Set<Dependency<?>> dependencies = RealMapBinder.MODULE_DEPENDENCIES;
-
         /**
          * An array of all the injectors.
          *
@@ -850,33 +845,95 @@ public final class RealMapBinder<K, V>
 
         K[] keys;
 
+        /**
+         * Lazily cached {@link ImmutableMap} when every entry factory is invariant (constant or
+         * {@code @Singleton}) and provisions cleanly without circular proxies, or {@link
+         * InternalFactory#NOT_CACHEABLE} when at least one entry is non-invariant.
+         */
+        @LazyInit
+        private volatile Object cachedMap;
+
         ExtensionRealMapProvider(BindingSelection<K, V> bindingSelection)
         {
             super(bindingSelection);
+        }
+
+        @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
+        private boolean isCacheable(int remainingHops)
+        {
+            if (!isInitialized()) {
+                return false;
+            }
+            SingleParameterInjector<V>[] localInjectors = injectors;
+            if (localInjectors == null) {
+                return true;
+            }
+            Object cached = cachedMap;
+            if (cached == InternalFactory.NOT_CACHEABLE) {
+                return false;
+            }
+            else if (cached != null) {
+                return true;
+            }
+            else if (remainingHops <= 0) {
+                return false;
+            }
+            else if (InternalFactory.areAllInvariant(localInjectors, remainingHops - 1)) {
+                return true;
+            }
+            else {
+                if (remainingHops == InternalFactory.MAX_INVARIANT_DEPTH) {
+                    cachedMap = InternalFactory.NOT_CACHEABLE;
+                }
+                return false;
+            }
+        }
+
+        @Override
+        boolean isInvariant(int remainingHops)
+        {
+            return provisionCallback == null && isCacheable(remainingHops);
+        }
+
+        @Nullable
+        @Override
+        @SuppressWarnings({
+                "ReferenceEquality", // Sentinel identity check against NOT_CACHEABLE.
+                "unchecked", // Non-sentinel cachedMap always holds ImmutableMap<K, V>.
+        })
+        Map<K, V> peekCachedInvariantValue()
+        {
+            if (!isInitialized() || provisionCallback != null) {
+                return null;
+            }
+            else if (injectors == null) {
+                return ImmutableMap.of();
+            }
+            else {
+                Object cached = cachedMap;
+                return (cached != null && cached != InternalFactory.NOT_CACHEABLE)
+                        ? (Map<K, V>) cached
+                        : null;
+            }
         }
 
         @Override
         protected void doInitialize(InjectorImpl injector, Errors errors)
                 throws ErrorsException
         {
+            ImmutableMap<K, Binding<V>> mapBindings = bindingSelection.getMapBindings();
             @SuppressWarnings("unchecked")
-            K[] keysArray = (K[]) new Object[bindingSelection.getMapBindings().size()];
+            K[] keysArray = (K[]) new Object[mapBindings.size()];
             keys = keysArray;
-            ImmutableSet.Builder<Dependency<?>> dependenciesBuilder =
-                    ImmutableSet.builderWithExpectedSize(bindingSelection.getMapBindings().size());
+            List<Dependency<?>> dependenciesList = new ArrayList<>(mapBindings.size());
             int i = 0;
-            for (Map.Entry<K, Binding<V>> entry : bindingSelection.getMapBindings().entrySet()) {
-                dependenciesBuilder.add(Dependency.get(entry.getValue().getKey()));
+            for (Map.Entry<K, Binding<V>> entry : mapBindings.entrySet()) {
+                dependenciesList.add(Dependency.get(entry.getValue().getKey()));
                 keys[i] = entry.getKey();
                 i++;
             }
 
-            ImmutableSet<Dependency<?>> localDependencies = dependenciesBuilder.build();
-            dependencies = localDependencies;
-
-            List<Dependency<?>> dependenciesList = localDependencies.asList();
-
-            // We know the type because we built up our own sets of dependencies, it's just
+            // We know the type because we built up our own list of dependencies, it's just
             // that the interface uses a "?" generic
             @SuppressWarnings("unchecked")
             SingleParameterInjector<V>[] typedInjectors =
@@ -885,6 +942,7 @@ public final class RealMapBinder<K, V>
         }
 
         @Override
+        @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
         protected Map<K, V> doProvision(InternalContext context, Dependency<?> dependency)
                 throws InternalProvisionException
         {
@@ -894,9 +952,35 @@ public final class RealMapBinder<K, V>
                 return ImmutableMap.of();
             }
 
+            Object cached = cachedMap;
+            if (cached != null && cached != InternalFactory.NOT_CACHEABLE) {
+                @SuppressWarnings("unchecked") // Non-sentinel cachedMap always holds ImmutableMap<K, V>.
+                Map<K, V> cachedResult = (Map<K, V>) cached;
+                return cachedResult;
+            }
+
+            boolean canCache = cached == null && isCacheable(InternalFactory.MAX_INVARIANT_DEPTH);
+
+            K[] localKeys = keys;
+            if (localInjectors.length == 1) {
+                K key = localKeys[0];
+                V value = localInjectors[0].inject(context);
+                if (value == null) {
+                    throw createNullValueException(
+                            key, bindingSelection.getMapBindings().get(key).getSource());
+                }
+                ImmutableMap<K, V> result = ImmutableMap.of(key, value);
+                if (canCache
+                        && InternalFactory.isPublishedInvariantValue(localInjectors[0].getFactory(), value)) {
+                    // Safe publication: ImmutableMap is immutable and published via volatile write.
+                    cachedMap = result;
+                }
+                return result;
+            }
+
             ImmutableMap.Builder<K, V> resultBuilder =
                     ImmutableMap.builderWithExpectedSize(localInjectors.length);
-            K[] localKeys = keys;
+            boolean sawUncacheableValue = false;
             for (int i = 0; i < localInjectors.length; i++) {
                 SingleParameterInjector<V> injector = localInjectors[i];
                 K key = localKeys[i];
@@ -907,11 +991,21 @@ public final class RealMapBinder<K, V>
                     throw createNullValueException(
                             key, bindingSelection.getMapBindings().get(key).getSource());
                 }
+                if (canCache
+                        && !sawUncacheableValue
+                        && !InternalFactory.isPublishedInvariantValue(injector.getFactory(), value)) {
+                    sawUncacheableValue = true;
+                }
 
                 resultBuilder.put(key, value);
             }
 
-            return resultBuilder.buildOrThrow();
+            ImmutableMap<K, V> result = resultBuilder.buildOrThrow();
+            if (canCache && !sawUncacheableValue) {
+                // Safe publication: ImmutableMap is immutable and published via volatile write.
+                cachedMap = result;
+            }
+            return result;
         }
 
         @Override
@@ -940,18 +1034,25 @@ public final class RealMapBinder<K, V>
         }
 
         @Override
-        protected Provider<Map<K, V>> doMakeProvider(InjectorImpl injector, Dependency<?> dependency)
+        Provider<Map<K, V>> doMakeProvider(InjectorImpl injector, Object keyOrDependency)
         {
             if (injectors == null) {
                 return InternalFactory.makeProviderFor(ImmutableMap.of(), this);
             }
-            return InternalFactory.makeDefaultProvider(this, injector, dependency);
+            else if (isInvariant(InternalFactory.MAX_INVARIANT_DEPTH)) {
+                return InternalFactory.makeInvariantCachingProvider(this, injector, keyOrDependency);
+            }
+            else {
+                return InternalFactory.makeDefaultProvider(this, injector, keyOrDependency);
+            }
         }
 
         @Override
-        public Set<Dependency<?>> getDependencies()
+        public ImmutableSet<Dependency<?>> getDependencies()
         {
-            return dependencies;
+            return bindingSelection.isInitialized()
+                    ? buildDependencies(bindingSelection.getMapBindings().values(), /* asProviders= */ false)
+                    : RealMapBinder.MODULE_DEPENDENCIES;
         }
 
         BindingSelection<K, V> getBindingSelection()
@@ -1042,7 +1143,7 @@ public final class RealMapBinder<K, V>
                 }
 
                 if (element instanceof ProviderInstanceBinding
-                        && bindingSelection.getEntrySetBinder().containsElement(element)) {
+                        && bindingSelection.getEntrySetSelection().containsElement(element)) {
                     // Safe because of the instanceof check, and containsElement() check
                     @SuppressWarnings({"unchecked", "rawtypes"})
                     ProviderInstanceBinding<Map.Entry<K, Provider<V>>> entryBinding =
@@ -1163,8 +1264,10 @@ public final class RealMapBinder<K, V>
         public void configure(Binder binder)
         {
             // Binds a Map<K, Set<Provider<V>>>
+            Key<Map<K, Set<Provider<V>>>> providerSetMultimapKey =
+                    bindingSelection.getProviderSetMultimapKey();
             binder
-                    .bind(bindingSelection.getProviderSetMultimapKey())
+                    .bind(providerSetMultimapKey)
                     .toProvider(new RealProviderMultimapProvider<K, V>(bindingSelection.getMapKey()));
 
             // Provide links from a few different public keys to the providerMultimapKey.
@@ -1173,15 +1276,15 @@ public final class RealMapBinder<K, V>
             // jakarta Provider).
             binder
                     .bind(bindingSelection.getJakartaProviderSetMultimapKey())
-                    .to((Key) bindingSelection.getProviderSetMultimapKey());
+                    .to((Key) providerSetMultimapKey);
 
             binder
                     .bind(bindingSelection.getProviderCollectionMultimapKey())
-                    .to((Key) bindingSelection.getProviderSetMultimapKey());
+                    .to((Key) providerSetMultimapKey);
 
             binder
                     .bind(bindingSelection.getJakartaProviderCollectionMultimapKey())
-                    .to((Key) bindingSelection.getProviderSetMultimapKey());
+                    .to((Key) providerSetMultimapKey);
 
             // Binds a Map<K, Set<V>>
             binder
@@ -1206,7 +1309,6 @@ public final class RealMapBinder<K, V>
                 extends RealMultimapBinderProviderWithDependencies<K, V, Map<K, Set<Provider<V>>>>
         {
             private Map<K, Set<Provider<V>>> multimapOfProviders;
-            private Set<Dependency<?>> dependencies = RealMapBinder.MODULE_DEPENDENCIES;
 
             private RealProviderMultimapProvider(Key<Map<K, V>> mapKey)
             {
@@ -1214,9 +1316,12 @@ public final class RealMapBinder<K, V>
             }
 
             @Override
-            public Set<Dependency<?>> getDependencies()
+            public ImmutableSet<Dependency<?>> getDependencies()
             {
-                return dependencies;
+                return isInitialized()
+                        ? buildMultimapDependencies(
+                        bindingSelection.getMultimapBindings(), /* asProviders= */ true)
+                        : RealMapBinder.MODULE_DEPENDENCIES;
             }
 
             @Override
@@ -1224,20 +1329,17 @@ public final class RealMapBinder<K, V>
             {
                 ImmutableMap.Builder<K, Set<Provider<V>>> multimapOfProvidersBuilder =
                         ImmutableMap.builderWithExpectedSize(bindingSelection.getMultimapBindings().size());
-                ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
                 for (Map.Entry<K, Set<Binding<V>>> entry :
                         bindingSelection.getMultimapBindings().entrySet()) {
                     ImmutableSet.Builder<Provider<V>> providersBuilder =
                             ImmutableSet.builderWithExpectedSize(entry.getValue().size());
                     for (Binding<V> binding : entry.getValue()) {
                         providersBuilder.add(binding.getProvider());
-                        dependenciesBuilder.add(Dependency.get(getKeyOfProvider(binding.getKey())));
                     }
 
                     multimapOfProvidersBuilder.put(entry.getKey(), providersBuilder.build());
                 }
                 multimapOfProviders = multimapOfProvidersBuilder.buildOrThrow();
-                dependencies = dependenciesBuilder.build();
             }
 
             @Override
@@ -1249,9 +1351,22 @@ public final class RealMapBinder<K, V>
             }
 
             @Override
+            boolean isInvariant(int remainingHops)
+            {
+                return provisionCallback == null && multimapOfProviders != null;
+            }
+
+            @Nullable
+            @Override
+            Map<K, Set<Provider<V>>> peekCachedInvariantValue()
+            {
+                return provisionCallback == null ? multimapOfProviders : null;
+            }
+
+            @Override
             Provider<Map<K, Set<Provider<V>>>> doMakeProvider(
                     InjectorImpl injector,
-                    Dependency<?> dependency)
+                    Object keyOrDependency)
             {
                 return InternalFactory.makeProviderFor(multimapOfProviders, this);
             }
@@ -1282,19 +1397,103 @@ public final class RealMapBinder<K, V>
                 }
             }
 
-            private Set<Dependency<?>> dependencies = RealMapBinder.MODULE_DEPENDENCIES;
-
             private PerKeyData<K, V>[] perKeyDatas;
+
+            /**
+             * Lazily cached {@link ImmutableMap} of {@link ImmutableSet}s when every entry factory is
+             * invariant and provisions cleanly without circular proxies, or {@link
+             * InternalFactory#NOT_CACHEABLE} when non-invariant.
+             */
+            @LazyInit
+            private volatile Object cachedMultimap;
 
             private RealMultimapProvider(Key<Map<K, V>> mapKey)
             {
                 super(mapKey);
             }
 
-            @Override
-            public Set<Dependency<?>> getDependencies()
+            private boolean areAllEntriesInvariant(PerKeyData<K, V>[] localPerKeyDatas, int depth)
             {
-                return dependencies;
+                if (depth <= 0) {
+                    return false;
+                }
+                for (int i = 0; i < localPerKeyDatas.length; i++) {
+                    if (!InternalFactory.areAllInvariant(localPerKeyDatas[i].injectors(), depth)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
+            private boolean isCacheable(int remainingHops)
+            {
+                if (!isInitialized()) {
+                    return false;
+                }
+                PerKeyData<K, V>[] localPerKeyDatas = perKeyDatas;
+                if (localPerKeyDatas == null) {
+                    return false;
+                }
+                else if (localPerKeyDatas.length == 0) {
+                    return true;
+                }
+                Object cached = cachedMultimap;
+                if (cached == InternalFactory.NOT_CACHEABLE) {
+                    return false;
+                }
+                else if (cached != null) {
+                    return true;
+                }
+                else if (remainingHops <= 0) {
+                    return false;
+                }
+                else if (areAllEntriesInvariant(localPerKeyDatas, remainingHops - 1)) {
+                    return true;
+                }
+                else {
+                    if (remainingHops == InternalFactory.MAX_INVARIANT_DEPTH) {
+                        cachedMultimap = InternalFactory.NOT_CACHEABLE;
+                    }
+                    return false;
+                }
+            }
+
+            @Override
+            boolean isInvariant(int remainingHops)
+            {
+                return provisionCallback == null && isCacheable(remainingHops);
+            }
+
+            @Nullable
+            @Override
+            @SuppressWarnings({
+                    "ReferenceEquality", // Sentinel identity check against NOT_CACHEABLE.
+                    "unchecked", // Non-sentinel cachedMultimap always holds ImmutableMap<K, Set<V>>.
+            })
+            Map<K, Set<V>> peekCachedInvariantValue()
+            {
+                if (!isInitialized() || provisionCallback != null || perKeyDatas == null) {
+                    return null;
+                }
+                else if (perKeyDatas.length == 0) {
+                    return ImmutableMap.of();
+                }
+                else {
+                    Object cached = cachedMultimap;
+                    return (cached != null && cached != InternalFactory.NOT_CACHEABLE)
+                            ? (Map<K, Set<V>>) cached
+                            : null;
+                }
+            }
+
+            @Override
+            public ImmutableSet<Dependency<?>> getDependencies()
+            {
+                return isInitialized()
+                        ? buildMultimapDependencies(
+                        bindingSelection.getMultimapBindings(), /* asProviders= */ false)
+                        : RealMapBinder.MODULE_DEPENDENCIES;
             }
 
             @Override
@@ -1305,7 +1504,6 @@ public final class RealMapBinder<K, V>
                 PerKeyData<K, V>[] typedPerKeyData =
                         new PerKeyData[bindingSelection.getMapBindings().size()];
                 perKeyDatas = typedPerKeyData;
-                ImmutableSet.Builder<Dependency<?>> dependenciesBuilder = ImmutableSet.builder();
                 List<Dependency<?>> dependenciesForKey = new ArrayList<>();
                 int i = 0;
                 for (Map.Entry<K, Set<Binding<V>>> entry :
@@ -1319,9 +1517,7 @@ public final class RealMapBinder<K, V>
                     Binding<V>[] bindingsArray = typedBindings;
                     int j = 0;
                     for (Binding<V> binding : bindings) {
-                        Dependency<V> dependency = Dependency.get(binding.getKey());
-                        dependenciesBuilder.add(dependency);
-                        dependenciesForKey.add(dependency);
+                        dependenciesForKey.add(Dependency.get(binding.getKey()));
                         bindingsArray[j] = binding;
                         j++;
                     }
@@ -1334,45 +1530,90 @@ public final class RealMapBinder<K, V>
                     perKeyDatas[i] = new PerKeyData<>(entry.getKey(), bindingsArray, injectors);
                     i++;
                 }
-
-                dependencies = dependenciesBuilder.build();
             }
 
             @Override
+            @SuppressWarnings("ReferenceEquality") // Sentinel identity check against NOT_CACHEABLE.
             protected Map<K, Set<V>> doProvision(InternalContext context, Dependency<?> dependency)
                     throws InternalProvisionException
             {
-                ImmutableMap.Builder<K, Set<V>> resultBuilder =
-                        ImmutableMap.builderWithExpectedSize(perKeyDatas.length);
-
-                for (PerKeyData<K, V> perKeyData : perKeyDatas) {
-                    ImmutableSet.Builder<V> bindingsBuilder =
-                            ImmutableSet.builderWithExpectedSize(perKeyData.injectors().length);
-                    SingleParameterInjector<V>[] injectors = perKeyData.injectors();
-                    for (int i = 0; i < injectors.length; i++) {
-                        SingleParameterInjector<V> injector = injectors[i];
-                        V value = injector.inject(context);
-
-                        if (value == null) {
-                            throw createNullValueException(perKeyData.key(), perKeyData.bindings()[i].getSource());
-                        }
-
-                        bindingsBuilder.add(value);
-                    }
-
-                    resultBuilder.put(perKeyData.key(), bindingsBuilder.build());
+                PerKeyData<K, V>[] localPerKeyDatas = perKeyDatas;
+                if (localPerKeyDatas.length == 0) {
+                    return ImmutableMap.of();
                 }
 
-                return resultBuilder.buildOrThrow();
+                Object cached = cachedMultimap;
+                if (cached != null && cached != InternalFactory.NOT_CACHEABLE) {
+                    @SuppressWarnings("unchecked") // Non-sentinel cachedMultimap holds ImmutableMap<K, Set<V>>.
+                    Map<K, Set<V>> cachedResult = (Map<K, Set<V>>) cached;
+                    return cachedResult;
+                }
+
+                boolean canCache = cached == null && isCacheable(InternalFactory.MAX_INVARIANT_DEPTH);
+
+                ImmutableMap.Builder<K, Set<V>> resultBuilder =
+                        ImmutableMap.builderWithExpectedSize(localPerKeyDatas.length);
+                boolean sawUncacheableValue = false;
+
+                for (PerKeyData<K, V> perKeyData : localPerKeyDatas) {
+                    SingleParameterInjector<V>[] injectors = perKeyData.injectors();
+                    if (injectors.length == 1) {
+                        V value = injectors[0].inject(context);
+                        if (value == null) {
+                            throw createNullValueException(
+                                    perKeyData.key(), perKeyData.bindings()[0].getSource());
+                        }
+                        if (canCache
+                                && !sawUncacheableValue
+                                && !InternalFactory.isPublishedInvariantValue(injectors[0].getFactory(), value)) {
+                            sawUncacheableValue = true;
+                        }
+                        resultBuilder.put(perKeyData.key(), ImmutableSet.of(value));
+                    }
+                    else {
+                        ImmutableSet.Builder<V> bindingsBuilder =
+                                ImmutableSet.builderWithExpectedSize(injectors.length);
+                        for (int i = 0; i < injectors.length; i++) {
+                            SingleParameterInjector<V> injector = injectors[i];
+                            V value = injector.inject(context);
+
+                            if (value == null) {
+                                throw createNullValueException(
+                                        perKeyData.key(), perKeyData.bindings()[i].getSource());
+                            }
+                            if (canCache
+                                    && !sawUncacheableValue
+                                    && !InternalFactory.isPublishedInvariantValue(injector.getFactory(), value)) {
+                                sawUncacheableValue = true;
+                            }
+
+                            bindingsBuilder.add(value);
+                        }
+
+                        resultBuilder.put(perKeyData.key(), bindingsBuilder.build());
+                    }
+                }
+
+                ImmutableMap<K, Set<V>> result = resultBuilder.buildOrThrow();
+                if (canCache && !sawUncacheableValue) {
+                    // Safe publication: ImmutableMap of ImmutableSets published via volatile write.
+                    cachedMultimap = result;
+                }
+                return result;
             }
 
             @Override
-            Provider<Map<K, Set<V>>> doMakeProvider(InjectorImpl injector, Dependency<?> dependency)
+            Provider<Map<K, Set<V>>> doMakeProvider(InjectorImpl injector, Object keyOrDependency)
             {
                 if (perKeyDatas.length == 0) {
                     return InternalFactory.makeProviderFor(ImmutableMap.of(), this);
                 }
-                return InternalFactory.makeDefaultProvider(this, injector, dependency);
+                else if (isInvariant(InternalFactory.MAX_INVARIANT_DEPTH)) {
+                    return InternalFactory.makeInvariantCachingProvider(this, injector, keyOrDependency);
+                }
+                else {
+                    return InternalFactory.makeDefaultProvider(this, injector, keyOrDependency);
+                }
             }
 
             @Override
@@ -1451,6 +1692,18 @@ public final class RealMapBinder<K, V>
         }
 
         @Override
+        boolean isInvariant(int remainingHops)
+        {
+            return provisionCallback == null && entry != null;
+        }
+
+        @Override
+        Map.@Nullable Entry<K, Provider<V>> peekCachedInvariantValue()
+        {
+            return provisionCallback == null ? entry : null;
+        }
+
+        @Override
         protected MethodHandle doGetHandle(LinkageContext context)
         {
             return InternalMethodHandles.constantFactoryGetHandle(entry);
@@ -1498,6 +1751,11 @@ public final class RealMapBinder<K, V>
         final BindingSelection<K, V> bindingSelection;
         private boolean initialized;
 
+        final boolean isInitialized()
+        {
+            return initialized;
+        }
+
         private RealMapBinderProviderWithDependencies(BindingSelection<K, V> bindingSelection)
         {
             // While MapBinders only depend on bindings created in modules so we could theoretically
@@ -1533,6 +1791,15 @@ public final class RealMapBinder<K, V>
             return super.makeProvider(injector, dependency);
         }
 
+        @Override
+        final Provider<P> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            if (initialized) {
+                return doMakeProvider(injector, key);
+            }
+            return super.makeProviderForKey(injector, key);
+        }
+
         /**
          * Initialize the factory. BindingSelection is guaranteed to be initialized at this point and
          * this will be called prior to any provisioning.
@@ -1540,7 +1807,7 @@ public final class RealMapBinder<K, V>
         protected abstract void doInitialize(InjectorImpl injector, Errors errors)
                 throws ErrorsException;
 
-        protected abstract Provider<P> doMakeProvider(InjectorImpl injector, Dependency<?> dependency);
+        abstract Provider<P> doMakeProvider(InjectorImpl injector, Object keyOrDependency);
 
         @Override
         public boolean equals(Object obj)
@@ -1572,6 +1839,11 @@ public final class RealMapBinder<K, V>
         final Key<Map<K, V>> mapKey;
         BindingSelection<K, V> bindingSelection;
         private boolean initialized;
+
+        boolean isInitialized()
+        {
+            return initialized;
+        }
 
         private RealMultimapBinderProviderWithDependencies(Key<Map<K, V>> mapKey)
         {
@@ -1621,7 +1893,16 @@ public final class RealMapBinder<K, V>
             return super.makeProvider(injector, dependency);
         }
 
-        abstract Provider<P> doMakeProvider(InjectorImpl injector, Dependency<?> dependency);
+        @Override
+        final Provider<P> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            if (initialized) {
+                return doMakeProvider(injector, key);
+            }
+            return super.makeProviderForKey(injector, key);
+        }
+
+        abstract Provider<P> doMakeProvider(InjectorImpl injector, Object keyOrDependency);
 
         /**
          * Initialize the factory. BindingSelection is guaranteed to be initialized at this point and

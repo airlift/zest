@@ -327,6 +327,18 @@ final class InjectorShell
         }
 
         @Override
+        Provider<Injector> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            return InternalFactory.makeProviderFor(injector, this);
+        }
+
+        @Override
+        Object getConstantValueIfAvailable(int remainingHops)
+        {
+            return injector;
+        }
+
+        @Override
         MethodHandleResult makeHandle(LinkageContext context, boolean linked)
         {
             return makeCachable(InternalMethodHandles.constantFactoryGetHandle(injector));
@@ -381,6 +393,12 @@ final class InjectorShell
         public Provider<Logger> makeProvider(InjectorImpl injector, Dependency<?> dependency)
         {
             return InternalFactory.makeProviderFor(makeLogger(dependency), this);
+        }
+
+        @Override
+        Provider<Logger> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            return InternalFactory.makeProviderFor(Logger.getAnonymousLogger(), this);
         }
 
         @Override

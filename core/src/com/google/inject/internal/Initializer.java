@@ -16,7 +16,7 @@
 
 package com.google.inject.internal;
 
-import com.google.common.collect.Multimap;
+import com.google.common.collect.ListMultimap;
 import com.google.inject.Binding;
 import com.google.inject.Key;
 import com.google.inject.Stage;
@@ -66,6 +66,14 @@ final class Initializer
      */
     private final IdentityHashMap<Object, InjectableReference<?>> initializablesCache =
             new IdentityHashMap<>();
+
+    /**
+     * Captures an injector from the hierarchy so {@link #injectAll} can enter a context even if
+     * static injection already initialized and cleared {@code pendingInjections.get(0)}. Cleared at
+     * the end of {@link #injectAll}.
+     */
+    @Nullable
+    private InjectorImpl injector;
 
     /**
      * Registers an instance for member injection when that step is performed.
@@ -126,6 +134,9 @@ final class Initializer
                         provisionCallback,
                         source,
                         cycleDetectingLockFactory.create(instance.getClass()));
+        if (this.injector == null) {
+            this.injector = injector;
+        }
         initializablesCache.put(instance, injectableReference);
         pendingInjections.add(injectableReference);
         return Optional.of(injectableReference);
@@ -158,12 +169,15 @@ final class Initializer
     {
         checkState(validationStarted, "Validation should be done before injection");
 
-        if (pendingInjections.isEmpty()) {
+        InjectorImpl currentInjector = this.injector;
+        if (pendingInjections.isEmpty() || currentInjector == null) {
+            pendingInjections.clear();
+            this.injector = null;
             return;
         }
         // Note: it doesn't actually matter which injector we use here, since all injectors in a
         // hierarchy can share the same context and literally do share the same contextLocal.
-        try (InternalContext context = pendingInjections.get(0).injector.enterContext()) {
+        try (InternalContext context = currentInjector.enterContext()) {
             for (InjectableReference<?> reference : pendingInjections) {
                 try {
                     reference.get(context);
@@ -174,6 +188,7 @@ final class Initializer
             }
         }
         pendingInjections.clear();
+        this.injector = null;
     }
 
     private enum InjectableReferenceState
@@ -188,17 +203,22 @@ final class Initializer
             implements Initializable<T>
     {
         private volatile InjectableReferenceState state = InjectableReferenceState.NEW;
+        @Nullable
         private volatile MembersInjectorImpl<T> membersInjector;
 
-        private final InjectorImpl injector;
+        @Nullable
+        private InjectorImpl injector;
         private final T instance;
-        private final TypeLiteral<T> type;
-        private final Object source;
         @Nullable
-        private final Key<T> key;
+        private TypeLiteral<T> type;
         @Nullable
-        private final ProvisionListenerStackCallback<T> provisionCallback;
-        private final CycleDetectingLock<?> lock;
+        private Object source;
+        @Nullable
+        private Key<T> key;
+        @Nullable
+        private ProvisionListenerStackCallback<T> provisionCallback;
+        @Nullable
+        private volatile CycleDetectingLock<?> lock;
 
         InjectableReference(
                 InjectorImpl injector,
@@ -228,6 +248,13 @@ final class Initializer
             state = InjectableReferenceState.VALIDATED;
         }
 
+        @Override
+        @Nullable
+        public T getIfReady()
+        {
+            return state == InjectableReferenceState.READY ? instance : null;
+        }
+
         /**
          * Reentrant. If {@code instance} was registered for injection at injector-creation time, this
          * method will ensure that all its members have been injected before returning.
@@ -240,9 +267,15 @@ final class Initializer
             if (state == InjectableReferenceState.READY) {
                 return instance;
             }
+            CycleDetectingLock<?> currentLock = this.lock;
+            if (currentLock == null) {
+                // Safe publication: `state = READY` is a volatile write performed strictly before
+                // `lock = null`, so observing `currentLock == null` happens-after injection finished.
+                return instance;
+            }
 
             // acquire lock for current binding to initialize an instance
-            Multimap<?, ?> lockCycle = lock.lockOrDetectPotentialLocksCycle();
+            ListMultimap<?, ?> lockCycle = currentLock.lockOrDetectPotentialLocksCycle();
             if (!lockCycle.isEmpty()) {
                 // Potential deadlock detected and creation lock is not taken.
                 // According to injectAll()'s contract return non-initialized instance.
@@ -282,13 +315,22 @@ final class Initializer
                 catch (InternalProvisionException ipe) {
                     throw ipe.addSource(source);
                 }
-                // mark instance as ready to skip a lock on subsequent calls
+                // Mark instance as ready before clearing initialization-only metadata and `lock = null`
+                // so any concurrent reader observing `state == READY` or `lock == null` sees fully
+                // injected fields and never dereferences cleared fields.
                 state = InjectableReferenceState.READY;
+                injector = null;
+                type = null;
+                source = null;
+                key = null;
+                provisionCallback = null;
+                membersInjector = null;
+                lock = null;
                 return instance;
             }
             finally {
                 // always release our creation lock, even on failures
-                lock.unlock();
+                currentLock.unlock();
             }
         }
 

@@ -16,17 +16,26 @@
 
 package com.google.inject.internal;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.Keep;
 import com.google.errorprone.annotations.concurrent.LazyInit;
+import com.google.inject.Key;
 import com.google.inject.Provider;
-import com.google.inject.Scope;
+import com.google.inject.ProvisionException;
+import com.google.inject.Scopes;
+import com.google.inject.internal.ProviderToInternalFactoryAdapter.KeyedProviderToInternalFactoryAdapter;
 import com.google.inject.spi.Dependency;
+import com.google.inject.spi.Message;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MutableCallSite;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.inject.internal.InternalMethodHandles.findVirtualOrDie;
 import static java.lang.invoke.MethodType.methodType;
 import static java.util.Objects.requireNonNull;
@@ -38,26 +47,64 @@ class InternalFactoryToScopedProviderAdapter<T>
         extends InternalFactory<T>
 {
     /**
-     * Creates a factory around a scoped provider.
+     * Creates a factory around a {@link SingletonScope}-scoped provider.
      */
-    static <T> InternalFactoryToScopedProviderAdapter<T> create(
-            Scope scopeInstance,
+    static <T> InternalFactoryToScopedProviderAdapter<T> createForSingleton(
             Provider<? extends T> provider,
             Object source)
     {
-        if (scopeInstance instanceof SingletonScope) {
-            return new ForSingletonScope<>(provider, source);
-        }
-        return new InternalFactoryToScopedProviderAdapter<>(provider, source);
+        return new ForSingletonScope<>(provider, source);
     }
 
-    private final Provider<? extends T> provider;
+    /**
+     * Creates a factory around a non-singleton custom-scoped provider.
+     */
+    static <T> InternalFactoryToScopedProviderAdapter<T> createForCustomScope(
+            Provider<? extends T> provider,
+            ProviderToInternalFactoryAdapter<T> unscopedAdapter,
+            Object source)
+    {
+        if (unscopedAdapter instanceof KeyedProviderToInternalFactoryAdapter) {
+            return new ForCustomScope<>(
+                    provider, (KeyedProviderToInternalFactoryAdapter<T>) unscopedAdapter, source);
+        }
+        else {
+            return new InternalFactoryToScopedProviderAdapter<>(provider, source);
+        }
+    }
+
+    /**
+     * Creates a fused {@link Scopes#SINGLETON} factory that collapses {@link
+     * ProviderToInternalFactoryAdapter}, {@link SingletonScope}'s anonymous provider, its {@code
+     * proxyCycleLock}, its eager {@link CycleDetectingLock}, and {@link ForSingletonScope} into a
+     * single factory object once initialized.
+     */
+    static <T> InternalFactory<T> createFusedSingleton(
+            Key<T> key,
+            InjectorImpl injector,
+            InternalFactory<? extends T> creator,
+            Object source)
+    {
+        return new FusedSingletonFactory<>(key, injector, creator, source);
+    }
+
+    final Provider<? extends T> provider;
     final Object source;
 
     private InternalFactoryToScopedProviderAdapter(Provider<? extends T> provider, Object source)
     {
         this.provider = requireNonNull(provider, "provider");
         this.source = requireNonNull(source, "source");
+    }
+
+    /**
+     * Returns the unscoped adapter that owns the dependency set on {@link InternalContext} by this
+     * factory, or {@code null} for singleton/method-handle adapters.
+     */
+    @Nullable
+    Object getDependencyOwner()
+    {
+        return null;
     }
 
     @Override
@@ -69,7 +116,9 @@ class InternalFactoryToScopedProviderAdapter<T>
         // create proxies of super-interfaces to support cyclic dependencies.  It would be nice to
         // drop the setDependency method (and field), but that could only happen if cyclic proxies
         // were also dropped.
-        context.setDependency(dependency);
+        Dependency<?> prevDep = context.getDependency();
+        Object prevOwner = context.getDependencyOwner();
+        context.setDependency(dependency, getDependencyOwner());
         try {
             T t = provider.get();
             if (t == null && !dependency.isNullable()) {
@@ -79,6 +128,9 @@ class InternalFactoryToScopedProviderAdapter<T>
         }
         catch (RuntimeException userException) {
             throw InternalProvisionException.errorInProvider(userException).addSource(source);
+        }
+        finally {
+            context.setDependency(prevDep, prevOwner);
         }
     }
 
@@ -130,6 +182,232 @@ class InternalFactoryToScopedProviderAdapter<T>
     }
 
     /**
+     * Attaches reversed delegation-chain hop sources to {@code ipe} during error unwinding.
+     */
+    private static InternalProvisionException addHopSources(
+            InternalProvisionException ipe,
+            @Nullable Object[] hopSources)
+    {
+        if (hopSources != null) {
+            for (int i = 0; i < hopSources.length; i++) {
+                ipe = ipe.addSource(hopSources[i]);
+            }
+        }
+        return ipe;
+    }
+
+    private static ProvisionException rethrowProviderError(
+            RuntimeException userException,
+            Object source,
+            @Nullable Object[] hopSources,
+            @Nullable Dependency<?> intermediateDependency,
+            Object keyOrDependency)
+    {
+        InternalProvisionException ipe =
+                addHopSources(
+                        InternalProvisionException.errorInProvider(userException).addSource(source),
+                        hopSources);
+        if (intermediateDependency != null) {
+            ipe = ipe.addSource(intermediateDependency);
+        }
+        return ipe.addSource(InternalFactory.toDependency(keyOrDependency)).toProvisionException();
+    }
+
+    /**
+     * Non-singleton custom-scope adapter. Keeps zero extra fields on {@link ForSingletonScope}
+     * while enabling zero-context direct {@link Provider} fast paths for custom scopes such as
+     * {@code @RequestScoped}.
+     */
+    static final class ForCustomScope<T>
+            extends InternalFactoryToScopedProviderAdapter<T>
+    {
+        private final KeyedProviderToInternalFactoryAdapter<T> unscopedAdapter;
+
+        ForCustomScope(
+                Provider<? extends T> provider,
+                KeyedProviderToInternalFactoryAdapter<T> unscopedAdapter,
+                Object source)
+        {
+            super(provider, source);
+            this.unscopedAdapter = requireNonNull(unscopedAdapter, "unscopedAdapter");
+        }
+
+        @Override
+        Object getDependencyOwner()
+        {
+            return unscopedAdapter;
+        }
+
+        /**
+         * Returns whether a zero-context direct provider is safe for {@code lookupKey} on {@code
+         * lookupInjector}: both injectors must agree on {@code disableCircularProxies} (so cache misses
+         * entering the adapter's owning injector observe the same proxy policy), and either {@code
+         * lookupKey} matches the scoped key or circular proxies are disabled (otherwise a miss needs
+         * the super-interface {@link Dependency} on {@link InternalContext} to generate a proxy).
+         */
+        boolean canUseDirectProvider(InjectorImpl lookupInjector, Key<?> lookupKey)
+        {
+            boolean lookupDisableProxies = lookupInjector.options.disableCircularProxies;
+            return lookupDisableProxies == unscopedAdapter.getInjector().options.disableCircularProxies
+                    && (lookupKey.equals(unscopedAdapter.getKey()) || lookupDisableProxies);
+        }
+
+        @Override
+        public Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency)
+        {
+            if (dependency.getInjectionPoint() == null
+                    && dependency.isNullable()
+                    && canUseDirectProvider(injector, dependency.getKey())) {
+                return makeScopedDirectProvider(dependency, /* hopSources= */ null, this);
+            }
+            else {
+                return super.makeProvider(injector, dependency);
+            }
+        }
+
+        @Override
+        Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            if (canUseDirectProvider(injector, key)) {
+                return makeScopedDirectProvider(key, /* hopSources= */ null, this);
+            }
+            else {
+                return super.makeProviderForKey(injector, key);
+            }
+        }
+
+        /**
+         * Returns a zero-context direct {@link Provider} that invokes the scoped provider without
+         * entering {@link InternalContext} on scope cache hits. Callers must ensure {@code
+         * keyOrDependency} is nullable (either a freestanding {@link Key} or a nullable {@link
+         * Dependency}). On a cache miss, {@link KeyedProviderToInternalFactoryAdapter#get()} enters
+         * {@link InternalContext} lazily and falls back to {@code Dependency.get(key)}.
+         */
+        Provider<T> makeScopedDirectProvider(
+                Object keyOrDependency,
+                @Nullable Object[] hopSources,
+                InternalFactory<?> toStringFactory)
+        {
+            return new ScopedDirectProvider<>(
+                    provider, source, keyOrDependency, hopSources, toStringFactory);
+        }
+
+        /**
+         * Returns a zero-context direct {@link Provider} for {@code OptionalBinder} bindings backed by
+         * this custom scope, wrapping the scoped result into a {@link Optional}.
+         */
+        Provider<Optional<T>> makeScopedOptionalDirectProvider(
+                Object keyOrDependency,
+                Dependency<?> targetDependency,
+                @Nullable Object[] hopSources,
+                InternalFactory<?> toStringFactory)
+        {
+            return new ScopedOptionalDirectProvider<>(
+                    provider,
+                    source,
+                    keyOrDependency,
+                    targetDependency,
+                    hopSources,
+                    toStringFactory);
+        }
+    }
+
+    /**
+     * Shared base for zero-context direct custom-scope providers.
+     */
+    private abstract static class AbstractScopedDirectProvider<T, R>
+            implements Provider<R>
+    {
+        final Provider<? extends T> provider;
+        final Object source;
+        final Object keyOrDependency;
+        @Nullable
+        final Object[] hopSources;
+        private final InternalFactory<?> toStringFactory;
+
+        AbstractScopedDirectProvider(
+                Provider<? extends T> provider,
+                Object source,
+                Object keyOrDependency,
+                @Nullable Object[] hopSources,
+                InternalFactory<?> toStringFactory)
+        {
+            this.provider = provider;
+            this.source = source;
+            this.keyOrDependency = keyOrDependency;
+            this.hopSources = hopSources;
+            this.toStringFactory = toStringFactory;
+        }
+
+        @Override
+        public final String toString()
+        {
+            return toStringFactory.toString();
+        }
+    }
+
+    /**
+     * Zero-context direct provider for nullable freestanding lookups backed by a custom scope. Keeps
+     * the hot {@link #get()} path to a single {@code provider.get()} call while attaching source and
+     * delegation hop sources only if a {@link RuntimeException} is thrown.
+     */
+    private static final class ScopedDirectProvider<T>
+            extends AbstractScopedDirectProvider<T, T>
+    {
+        ScopedDirectProvider(
+                Provider<? extends T> provider,
+                Object source,
+                Object keyOrDependency,
+                @Nullable Object[] hopSources,
+                InternalFactory<?> toStringFactory)
+        {
+            super(provider, source, keyOrDependency, hopSources, toStringFactory);
+        }
+
+        @Override
+        public T get()
+        {
+            try {
+                return provider.get();
+            }
+            catch (RuntimeException userException) {
+                throw rethrowProviderError(
+                        userException, source, hopSources, /* intermediateDependency= */ null, keyOrDependency);
+            }
+        }
+    }
+
+    private static final class ScopedOptionalDirectProvider<T>
+            extends AbstractScopedDirectProvider<T, Optional<T>>
+    {
+        private final Dependency<?> targetDependency;
+
+        ScopedOptionalDirectProvider(
+                Provider<? extends T> provider,
+                Object source,
+                Object keyOrDependency,
+                Dependency<?> targetDependency,
+                @Nullable Object[] hopSources,
+                InternalFactory<?> toStringFactory)
+        {
+            super(provider, source, keyOrDependency, hopSources, toStringFactory);
+            this.targetDependency = targetDependency;
+        }
+
+        @Override
+        public Optional<T> get()
+        {
+            try {
+                return Optional.ofNullable(provider.get());
+            }
+            catch (RuntimeException userException) {
+                throw rethrowProviderError(
+                        userException, source, hopSources, targetDependency, keyOrDependency);
+            }
+        }
+    }
+
+    /**
      * A factory that wraps a provider that has been scoped by the singleton scope.
      *
      * <p>This special case allows us to optimize the behavior of Provider instances for singleton
@@ -137,6 +415,7 @@ class InternalFactoryToScopedProviderAdapter<T>
      */
     static final class ForSingletonScope<T>
             extends InternalFactoryToScopedProviderAdapter<T>
+            implements InternalFactory.CachedSingletonFactory
     {
         private static final Object UNINITIALIZED_VALUE = new Object();
 
@@ -151,6 +430,32 @@ class InternalFactoryToScopedProviderAdapter<T>
         ForSingletonScope(Provider<? extends T> provider, Object source)
         {
             super(provider, source);
+        }
+
+        /**
+         * Returns the cached non-null singleton instance if already initialized, or {@code null} if
+         * uninitialized or initialized to {@code null}.
+         */
+        @Override
+        @Nullable
+        public Object peekCachedNonNullValue()
+        {
+            Object v = this.value;
+            return v != UNINITIALIZED_VALUE ? v : null;
+        }
+
+        @Override
+        boolean isInvariant(int remainingHops)
+        {
+            return true;
+        }
+
+        @Nullable
+        @Override
+        @SuppressWarnings("unchecked") // Cached non-null value was produced by this T factory.
+        T peekCachedInvariantValue()
+        {
+            return (T) peekCachedNonNullValue();
         }
 
         @Override
@@ -189,7 +494,7 @@ class InternalFactoryToScopedProviderAdapter<T>
             return makeCachable(new SingletonCallSite(result.methodHandle(), source).dynamicInvoker());
         }
 
-        private static MethodHandle getHandleForConstant(Object source, Object value)
+        static MethodHandle getHandleForConstant(Object source, Object value)
         {
             var handle = InternalMethodHandles.constantFactoryGetHandle(value);
             // Since this is a constant, we only need to null check if it is actually null.
@@ -253,50 +558,599 @@ class InternalFactoryToScopedProviderAdapter<T>
         }
 
         @Override
+        @Nullable
+        Object getConstantValueIfAvailable(int remainingHops)
+        {
+            Object v = this.value;
+            if (v == UNINITIALIZED_VALUE) {
+                return null;
+            }
+            else {
+                return v != null ? v : NOT_CONSTANT;
+            }
+        }
+
+        @Override
+        Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            var value = this.value;
+            if (value != UNINITIALIZED_VALUE) {
+                if (value == null) {
+                    return new InstanceProvider<>(null, this);
+                }
+                else {
+                    // safe because we only store values of T or UNINITIALIZED_VALUE
+                    @SuppressWarnings("unchecked")
+                    T typedValue = (T) value;
+                    return InternalFactory.makeProviderFor(typedValue, this);
+                }
+            }
+            else {
+                return makeNullableProvider(injector, key);
+            }
+        }
+
+        @Override
         public Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency)
         {
             var value = this.value;
             if (value != UNINITIALIZED_VALUE) {
+                // safe because we only store values of T or UNINITIALIZED_VALUE
                 @SuppressWarnings("unchecked")
                 T typedValue = (T) value;
                 return InternalFactory.makeProviderForNullable(typedValue, this, dependency, source);
             }
-            if (dependency.isNullable()) {
-                return () -> {
-                    Object cached = ForSingletonScope.this.value;
-                    if (cached != UNINITIALIZED_VALUE) {
-                        // safe because we only store values of T or UNINITIALIZED_VALUE
-                        @SuppressWarnings("unchecked")
-                        T typedValue = (T) cached;
-                        return typedValue;
+            else if (dependency.isNullable()) {
+                return makeNullableProvider(injector, dependency);
+            }
+            else {
+                return new Provider<T>()
+                {
+                    @Override
+                    public T get()
+                    {
+                        try {
+                            Object value = ForSingletonScope.this.value;
+                            if (value != UNINITIALIZED_VALUE) {
+                                if (value == null) {
+                                    InternalProvisionException.onNullInjectedIntoNonNullableDependency(
+                                            source, dependency);
+                                }
+                                // safe because we only store values of T or UNINITIALIZED_VALUE
+                                @SuppressWarnings("unchecked")
+                                T typedValue = (T) value;
+                                return typedValue;
+                            }
+                            return getAndCache(injector, dependency);
+                        }
+                        catch (InternalProvisionException e) {
+                            throw e.addSource(dependency).toProvisionException();
+                        }
                     }
+
+                    @Override
+                    public String toString()
+                    {
+                        return ForSingletonScope.this.toString();
+                    }
+                };
+            }
+        }
+
+        private Provider<T> makeNullableProvider(InjectorImpl injector, Object keyOrDependency)
+        {
+            return new NullableSingletonProvider(injector, keyOrDependency);
+        }
+
+        /**
+         * Lazy nullable singleton provider that materializes {@link Dependency} only on init miss.
+         */
+        final class NullableSingletonProvider
+                implements Provider<T>, InternalFactory.CachedSingletonProvider
+        {
+            private final InjectorImpl injector;
+            private final Object keyOrDependency;
+
+            NullableSingletonProvider(InjectorImpl injector, Object keyOrDependency)
+            {
+                this.injector = injector;
+                this.keyOrDependency = keyOrDependency;
+            }
+
+            @Override
+            @Nullable
+            public Object peekCachedNonNullValue()
+            {
+                return ForSingletonScope.this.peekCachedNonNullValue();
+            }
+
+            @Override
+            public T get()
+            {
+                Object value = ForSingletonScope.this.value;
+                if (value != UNINITIALIZED_VALUE) {
+                    // safe because we only store values of T or UNINITIALIZED_VALUE
+                    @SuppressWarnings("unchecked")
+                    T typedValue = (T) value;
+                    return typedValue;
+                }
+                Dependency<?> dependency = InternalFactory.toDependency(keyOrDependency);
+                try {
+                    return getAndCache(injector, dependency);
+                }
+                catch (InternalProvisionException e) {
+                    throw e.addSource(dependency).toProvisionException();
+                }
+            }
+
+            @Override
+            public String toString()
+            {
+                return ForSingletonScope.this.toString();
+            }
+        }
+    }
+
+    /**
+     * Temporary initialization state held by {@link FusedSingletonFactory} until a non-proxy
+     * singleton value is published, after which it is replaced by {@link #creator} so all locking and
+     * proxy metadata become eligible for GC.
+     */
+    private static final class SingletonInitState<T>
+    {
+        final Key<T> key;
+        final InjectorImpl injector;
+        final InternalFactory<? extends T> creator;
+        @Nullable
+        volatile CycleDetectingLock<Key<?>> creationLock;
+        @Nullable
+        DelegatingInvocationHandler invocationHandler;
+
+        SingletonInitState(Key<T> key, InjectorImpl injector, InternalFactory<? extends T> creator)
+        {
+            this.key = key;
+            this.injector = injector;
+            this.creator = creator;
+        }
+
+        CycleDetectingLock<Key<?>> getOrCreateLock()
+        {
+            CycleDetectingLock<Key<?>> lock = creationLock;
+            if (lock == null) {
+                synchronized (this) {
+                    lock = creationLock;
+                    if (lock == null) {
+                        lock = SingletonScope.createLock(key);
+                        creationLock = lock;
+                    }
+                }
+            }
+            return lock;
+        }
+    }
+
+    /**
+     * Fused {@link Scopes#SINGLETON} factory. Once initialized, retains only {@code source}, {@code
+     * value}, and {@code creator} (preserving exact {@code creator[Scopes.SINGLETON]} {@link
+     * #toString()} parity) and also acts directly as the freestanding nullable {@link Provider}
+     * before initialization.
+     */
+    static final class FusedSingletonFactory<T>
+            extends InternalFactory<T>
+            implements InternalFactory.CachedSingletonFactory,
+                       InternalFactory.CachedSingletonProvider,
+                       Provider<T>
+    {
+        private static final Object UNINITIALIZED_VALUE = new Object();
+
+        private final Object source;
+        @LazyInit
+        private volatile Object value = UNINITIALIZED_VALUE;
+        // Holds SingletonInitState<T> until a non-proxy value is published, then switches to `creator`.
+        private volatile Object stateOrCreator;
+
+        FusedSingletonFactory(
+                Key<T> key,
+                InjectorImpl injector,
+                InternalFactory<? extends T> creator,
+                Object source)
+        {
+            this.source = requireNonNull(source, "source");
+            this.stateOrCreator =
+                    new SingletonInitState<>(
+                            requireNonNull(key, "key"),
+                            requireNonNull(injector, "injector"),
+                            requireNonNull(creator, "creator"));
+        }
+
+        @Override
+        @Nullable
+        public Object peekCachedNonNullValue()
+        {
+            Object v = this.value;
+            return v != UNINITIALIZED_VALUE ? v : null;
+        }
+
+        @Override
+        @Nullable
+        Object getConstantValueIfAvailable(int remainingHops)
+        {
+            Object v = this.value;
+            if (v == UNINITIALIZED_VALUE) {
+                return null;
+            }
+            else {
+                return v != null ? v : NOT_CONSTANT;
+            }
+        }
+
+        @Override
+        boolean isInvariant(int remainingHops)
+        {
+            return true;
+        }
+
+        @Nullable
+        @Override
+        @SuppressWarnings("unchecked") // Cached non-null value was produced by this T factory.
+        T peekCachedInvariantValue()
+        {
+            return (T) peekCachedNonNullValue();
+        }
+
+        private T checkNullability(Object initializedValue, Dependency<?> dependency)
+                throws InternalProvisionException
+        {
+            @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+            T typedValue = (T) initializedValue;
+            if (typedValue == null && !dependency.isNullable()) {
+                InternalProvisionException.onNullInjectedIntoNonNullableDependency(source, dependency);
+            }
+            return typedValue;
+        }
+
+        @Override
+        public T get(InternalContext context, Dependency<?> dependency, boolean linked)
+                throws InternalProvisionException
+        {
+            Object val = this.value;
+            if (val != UNINITIALIZED_VALUE) {
+                return checkNullability(val, dependency);
+            }
+            else {
+                return getSlow(context, dependency);
+            }
+        }
+
+        @Override
+        public T get()
+        {
+            Object val = this.value;
+            if (val != UNINITIALIZED_VALUE) {
+                @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+                T typedValue = (T) val;
+                return typedValue;
+            }
+            else {
+                Object sc = this.stateOrCreator;
+                if (!(sc instanceof SingletonInitState)) {
+                    @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+                    T typedValue = (T) this.value;
+                    return typedValue;
+                }
+                else {
+                    SingletonInitState<?> state = (SingletonInitState<?>) sc;
+                    Dependency<?> dep = Dependency.get(state.key);
+                    try (InternalContext context = state.injector.enterContext()) {
+                        return get(context, dep, /* linked= */ false);
+                    }
+                    catch (InternalProvisionException e) {
+                        throw e.addSource(dep).toProvisionException();
+                    }
+                }
+            }
+        }
+
+        private T getSlow(InternalContext context, Dependency<?> dependency)
+                throws InternalProvisionException
+        {
+            Object sc = this.stateOrCreator;
+            if (!(sc instanceof SingletonInitState)) {
+                // Safe because `value` is published strictly before replacing `stateOrCreator`.
+                return checkNullability(this.value, dependency);
+            }
+
+            @SuppressWarnings("unchecked") // stateOrCreator holds SingletonInitState<T> before publish
+            SingletonInitState<T> state = (SingletonInitState<T>) sc;
+            CycleDetectingLock<Key<?>> creationLock = state.getOrCreateLock();
+            ListMultimap<Thread, Key<?>> locksCycle = creationLock.lockOrDetectPotentialLocksCycle();
+
+            if (locksCycle.isEmpty()) {
+                try {
+                    if (this.value == UNINITIALIZED_VALUE) {
+                        T provided;
+                        Dependency<?> prevDep = context.getDependency();
+                        Object prevOwner = context.getDependencyOwner();
+                        if (prevDep != null || prevOwner != null) {
+                            context.setDependency(null, null);
+                        }
+                        try {
+                            provided = state.creator.get(context, dependency, /* linked= */ true);
+                        }
+                        catch (InternalProvisionException ipe) {
+                            throw ipe.addSource(source);
+                        }
+                        catch (RuntimeException userException) {
+                            throw InternalProvisionException.errorInProvider(userException).addSource(source);
+                        }
+                        finally {
+                            if (prevDep != null || prevOwner != null) {
+                                context.setDependency(prevDep, prevOwner);
+                            }
+                        }
+
+                        if (this.value == UNINITIALIZED_VALUE) {
+                            if (Scopes.isCircularProxy(provided)) {
+                                return provided;
+                            }
+                            synchronized (state) {
+                                if (state.invocationHandler != null) {
+                                    state.invocationHandler.setDelegate(provided);
+                                    state.invocationHandler = null;
+                                }
+                                // Publish `value` strictly before replacing `stateOrCreator = state.creator` so
+                                // concurrent readers seeing !(stateOrCreator instanceof SingletonInitState)
+                                // always observe the initialized value.
+                                this.value = provided;
+                                this.stateOrCreator = state.creator;
+                            }
+                        }
+                        else {
+                            @SuppressWarnings("ReferenceEquality") // exact identity check matching SingletonScope
+                            boolean sameInstance = this.value == provided;
+                            if (!sameInstance) {
+                                throw InternalProvisionException.errorInProvider(
+                                                new IllegalStateException(
+                                                        "Singleton is called recursively returning different results"))
+                                        .addSource(source);
+                            }
+                        }
+                    }
+                }
+                finally {
+                    creationLock.unlock();
+                }
+            }
+            else {
+                T proxy = createCircularProxyOrThrow(context, state, dependency, locksCycle);
+                if (proxy != null) {
+                    return proxy;
+                }
+            }
+
+            Object initialized = this.value;
+            checkState(
+                    initialized != UNINITIALIZED_VALUE,
+                    "Internal error: Singleton is not initialized contrary to our expectations");
+            return checkNullability(initialized, dependency);
+        }
+
+        /**
+         * Resolves a cross-thread singleton lock cycle by creating a circular proxy under {@code
+         * state}'s monitor or throwing a cycle error, returning {@code null} if {@link #value} became
+         * initialized before the monitor was acquired.
+         */
+        @Nullable
+        private T createCircularProxyOrThrow(
+                InternalContext context,
+                SingletonInitState<T> state,
+                @Nullable Dependency<?> dependency,
+                ListMultimap<Thread, Key<?>> locksCycle)
+                throws InternalProvisionException
+        {
+            synchronized (state) {
+                if (this.value != UNINITIALIZED_VALUE) {
+                    return null;
+                }
+                Class<?> rawType =
+                        dependency != null
+                                ? dependency.getKey().getTypeLiteral().getRawType()
+                                : state.key.getTypeLiteral().getRawType();
+                try {
+                    if (!context.areCircularProxiesEnabled()) {
+                        throw InternalProvisionException.circularDependenciesDisabled(rawType);
+                    }
+                    else if (!rawType.isInterface()) {
+                        throw InternalProvisionException.cannotProxyClass(rawType);
+                    }
+                    if (state.invocationHandler == null) {
+                        state.invocationHandler = new DelegatingInvocationHandler();
+                    }
+                    @SuppressWarnings("unchecked") // rawType is assignable to T (verified by Guice binding)
+                    T proxy = (T) CircularProxies.newCircularProxy(rawType, state.invocationHandler);
+                    return proxy;
+                }
+                catch (InternalProvisionException e) {
+                    Message proxyCreationError = e.getErrors().stream().collect(onlyElement());
+                    Message cycleDependenciesMessage =
+                            SingletonScope.createCycleDependenciesMessage(locksCycle, proxyCreationError);
+                    throw InternalProvisionException.errorInProvider(
+                                    new ProvisionException(
+                                            ImmutableList.of(cycleDependenciesMessage, proxyCreationError)))
+                            .addSource(source);
+                }
+            }
+        }
+
+        private T getAndCache(InjectorImpl injector, Dependency<?> dependency)
+                throws InternalProvisionException
+        {
+            try (InternalContext context = injector.enterContext()) {
+                return get(context, dependency, /* linked= */ false);
+            }
+        }
+
+        @Override
+        Provider<T> makeProviderForKey(InjectorImpl injector, Key<?> key)
+        {
+            Object val = this.value;
+            if (val != UNINITIALIZED_VALUE) {
+                @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+                T typedValue = (T) val;
+                return new InstanceProvider<>(typedValue, this);
+            }
+            else {
+                return makeNullableProvider(injector, key);
+            }
+        }
+
+        @Override
+        public Provider<T> makeProvider(InjectorImpl injector, Dependency<?> dependency)
+        {
+            Object val = this.value;
+            if (val != UNINITIALIZED_VALUE) {
+                @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+                T typedValue = (T) val;
+                return InternalFactory.makeProviderForNullable(typedValue, this, dependency, source);
+            }
+            else if (dependency.isNullable()) {
+                return makeNullableProvider(injector, dependency);
+            }
+            else {
+                return new Provider<T>()
+                {
+                    @Override
+                    public T get()
+                    {
+                        try {
+                            Object v = FusedSingletonFactory.this.value;
+                            if (v != UNINITIALIZED_VALUE) {
+                                return checkNullability(v, dependency);
+                            }
+                            else {
+                                return getAndCache(injector, dependency);
+                            }
+                        }
+                        catch (InternalProvisionException e) {
+                            throw e.addSource(dependency).toProvisionException();
+                        }
+                    }
+
+                    @Override
+                    public String toString()
+                    {
+                        return FusedSingletonFactory.this.toString();
+                    }
+                };
+            }
+        }
+
+        private Provider<T> makeNullableProvider(InjectorImpl injector, Object keyOrDependency)
+        {
+            Object sc = this.stateOrCreator;
+            if (sc instanceof SingletonInitState) {
+                SingletonInitState<?> state = (SingletonInitState<?>) sc;
+                if (injector == state.injector) {
+                    if (keyOrDependency instanceof Key) {
+                        if (keyOrDependency.equals(state.key)) {
+                            return this;
+                        }
+                    }
+                    else if (keyOrDependency instanceof Dependency) {
+                        Dependency<?> dep = (Dependency<?>) keyOrDependency;
+                        if (dep.getInjectionPoint() == null && dep.getKey().equals(state.key)) {
+                            return this;
+                        }
+                    }
+                }
+            }
+            return new FusedNullableSingletonProvider(injector, keyOrDependency);
+        }
+
+        /**
+         * Lazy nullable singleton provider that materializes {@link Dependency} only on init miss.
+         */
+        final class FusedNullableSingletonProvider
+                implements Provider<T>, InternalFactory.CachedSingletonProvider
+        {
+            private final InjectorImpl injector;
+            private final Object keyOrDependency;
+
+            FusedNullableSingletonProvider(InjectorImpl injector, Object keyOrDependency)
+            {
+                this.injector = injector;
+                this.keyOrDependency = keyOrDependency;
+            }
+
+            @Override
+            @Nullable
+            public Object peekCachedNonNullValue()
+            {
+                return FusedSingletonFactory.this.peekCachedNonNullValue();
+            }
+
+            @Override
+            public T get()
+            {
+                Object v = FusedSingletonFactory.this.value;
+                if (v != UNINITIALIZED_VALUE) {
+                    @SuppressWarnings("unchecked") // value holds only T or UNINITIALIZED_VALUE
+                    T typedValue = (T) v;
+                    return typedValue;
+                }
+                else {
+                    Dependency<?> dependency = InternalFactory.toDependency(keyOrDependency);
                     try {
                         return getAndCache(injector, dependency);
                     }
                     catch (InternalProvisionException e) {
                         throw e.addSource(dependency).toProvisionException();
                     }
-                };
+                }
             }
-            return () -> {
-                try {
-                    Object cached = ForSingletonScope.this.value;
-                    if (cached != UNINITIALIZED_VALUE) {
-                        if (cached == null) {
-                            InternalProvisionException.onNullInjectedIntoNonNullableDependency(
-                                    source, dependency);
-                        }
-                        // safe because we only store values of T or UNINITIALIZED_VALUE
-                        @SuppressWarnings("unchecked")
-                        T typedValue = (T) cached;
-                        return typedValue;
-                    }
-                    return getAndCache(injector, dependency);
-                }
-                catch (InternalProvisionException e) {
-                    throw e.addSource(dependency).toProvisionException();
-                }
-            };
+
+            @Override
+            public String toString()
+            {
+                return FusedSingletonFactory.this.toString();
+            }
+        }
+
+        @Keep
+        Object getForHandle(InternalContext context, Dependency<?> dependency)
+                throws InternalProvisionException
+        {
+            return get(context, dependency, /* linked= */ false);
+        }
+
+        private static final class FusedSingletonGetHandle
+        {
+            static final MethodHandle HANDLE =
+                    findVirtualOrDie(
+                            FusedSingletonFactory.class,
+                            "getForHandle",
+                            methodType(Object.class, InternalContext.class, Dependency.class));
+        }
+
+        @Override
+        MethodHandleResult makeHandle(LinkageContext context, boolean linked)
+        {
+            Object val = this.value;
+            if (val != UNINITIALIZED_VALUE) {
+                return makeCachable(ForSingletonScope.getHandleForConstant(source, val));
+            }
+            var getHandle = FusedSingletonGetHandle.HANDLE.bindTo(this);
+            return makeCachable(
+                    new ForSingletonScope.SingletonCallSite(getHandle, source).dynamicInvoker());
+        }
+
+        @Override
+        public String toString()
+        {
+            Object sc = this.stateOrCreator;
+            Object creator =
+                    (sc instanceof SingletonInitState) ? ((SingletonInitState<?>) sc).creator : sc;
+            return "%s[%s]".formatted(creator, Scopes.SINGLETON);
         }
     }
 }

@@ -72,8 +72,11 @@ class ProvidedByInternalFactory<T>
             throw new IllegalStateException("not initialized");
         }
         try {
-            // TODO: lukes - Is this the right 'dependency' to pass?
-            Provider<? extends T> provider = localProviderFactory.get(context, dependency, true);
+            Provider<? extends T> provider = localProviderFactory.peekCachedInvariantValue();
+            if (provider == null) {
+                // TODO: lukes - Is this the right 'dependency' to pass?
+                provider = localProviderFactory.get(context, dependency, true);
+            }
             return circularGet(provider, context, dependency, provisionCallback);
         }
         catch (InternalProvisionException ipe) {
@@ -126,12 +129,10 @@ class ProvidedByInternalFactory<T>
     // Historically this had a different error check than other providers,
     // so we preserve that behavior.
     @Override
-    protected void validateReturnType(T t)
-            throws InternalProvisionException
+    protected InternalProvisionException invalidReturnTypeException(
+            Class<?> actualClass,
+            Class<?> rawType)
     {
-        if (t != null && !providedRawType.isInstance(t)) {
-            throw InternalProvisionException.subtypeNotProvided(providerType, providedRawType)
-                    .addSource(source);
-        }
+        return InternalProvisionException.subtypeNotProvided(providerType, rawType).addSource(source);
     }
 }
