@@ -212,6 +212,67 @@ public final class InternalContextTest
         }
     }
 
+    @Test
+    public void testWithoutProxySupport_inlineSlotsSpillAndReturnToInlineMode()
+            throws InternalProvisionException
+    {
+        InternalContext.WithoutProxySupport context =
+                new InternalContext.WithoutProxySupport(new Object[1]);
+        assertThat(context.isEmpty()).isTrue();
+        assertThat(context.isReusable()).isTrue();
+
+        // Depth 1..4 stays in inline mode (table stays unallocated, get() returns -1).
+        for (int id = 1; id <= 4; id++) {
+            assertThat(context.tryStartConstruction(id, DEP)).isNull();
+            assertThat(context.get(id)).isEqualTo(-1);
+        }
+        assertThat(context.isEmpty()).isFalse();
+        assertThat(context.isReusable()).isFalse();
+
+        // Cycle detected while in inline mode.
+        assertThrows(
+                InternalProvisionException.class,
+                () -> context.tryStartConstruction(2, PROXYABLE_DEP));
+
+        // Out-of-order inline removal.
+        context.finishConstruction(2, null);
+        assertThat(context.tryStartConstruction(2, DEP)).isNull();
+
+        // Depth 5 spills into Robin Hood table.
+        assertThat(context.tryStartConstruction(5, DEP)).isNull();
+        assertThat(context.get(1)).isAtLeast(0);
+        assertThat(context.get(5)).isAtLeast(0);
+
+        // Removing all entries returns to inline mode and becomes reusable again.
+        for (int id : new int[] {5, 4, 3, 2, 1}) {
+            context.finishConstruction(id, null);
+        }
+        assertThat(context.isEmpty()).isTrue();
+        assertThat(context.isReusable()).isTrue();
+
+        // Re-entering depth 1 uses inline mode again without allocating.
+        assertThat(context.tryStartConstruction(99, DEP)).isNull();
+        assertThat(context.get(99)).isEqualTo(-1);
+        context.finishConstruction(99, null);
+        assertThat(context.isEmpty()).isTrue();
+    }
+
+    @Test
+    public void testWithProxySupport_lazyTableAllocationAndReusable()
+            throws InternalProvisionException
+    {
+        InternalContext.WithProxySupport context =
+                new InternalContext.WithProxySupport(new Object[1]);
+        assertThat(context.isReusable()).isTrue();
+        assertThat(context.get(1)).isEqualTo(-1);
+        assertThrows(IllegalStateException.class, () -> context.remove(1));
+
+        assertThat(context.tryStartConstruction(1, DEP)).isNull();
+        assertThat(context.isReusable()).isFalse();
+        context.finishConstruction(1, "value");
+        assertThat(context.isReusable()).isTrue();
+    }
+
     private static int[] shuffleArray(int[] arr, Random rnd)
     {
         for (int i = arr.length - 1; i > 0; i--) {

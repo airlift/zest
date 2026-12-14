@@ -41,9 +41,11 @@ class MembersInjectorImpl<T>
             InjectorImpl injector,
             TypeLiteral<T> typeLiteral,
             EncounterImpl<T> encounter,
-            ImmutableList<SingleMemberInjector> memberInjectors)
+            @Nullable SingleMemberInjector[] memberInjectors)
     {
-        memberInjectors = memberInjectors.isEmpty() ? null : memberInjectors;
+        if (memberInjectors != null && memberInjectors.length == 0) {
+            memberInjectors = null;
+        }
         var userMembersInjectors =
                 encounter.getMembersInjectors().isEmpty() ? null : encounter.getMembersInjectors().asList();
         var injectionListeners =
@@ -58,8 +60,7 @@ class MembersInjectorImpl<T>
         boolean hasWork =
                 memberInjectors != null
                         || userMembersInjectors != null
-                        || injectionListeners != null
-;
+                        || injectionListeners != null;
         if (hasWork && InternalFlags.getUseMethodHandlesForMemberInjectionOption()) {
             return new MethodHandleMembersInjectorImpl<>(
                     injector,
@@ -68,31 +69,30 @@ class MembersInjectorImpl<T>
                     userMembersInjectors,
                     injectionListeners);
         }
-        return new MembersInjectorImpl<>(
-                injector,
-                typeLiteral,
-                memberInjectors,
-                userMembersInjectors,
-                injectionListeners);
+        else {
+            return new MembersInjectorImpl<>(
+                    injector,
+                    typeLiteral,
+                    memberInjectors,
+                    userMembersInjectors,
+                    injectionListeners);
+        }
     }
 
     protected final TypeLiteral<T> typeLiteral;
     protected final InjectorImpl injector;
-    // a null list means empty. Since it is common for many of these lists to be empty we can save
-    // some memory lookups by representing empty as null.
+    // Null means empty. Storing a compact array avoids ImmutableList wrapper overhead on every type.
     @Nullable
-    protected final ImmutableList<SingleMemberInjector> memberInjectors;
+    protected final SingleMemberInjector[] memberInjectors;
     @Nullable
     protected final ImmutableList<MembersInjector<? super T>> userMembersInjectors;
     @Nullable
     protected final ImmutableList<InjectionListener<? super T>> injectionListeners;
 
-    @Nullable
-
     private MembersInjectorImpl(
             InjectorImpl injector,
             TypeLiteral<T> typeLiteral,
-            ImmutableList<SingleMemberInjector> memberInjectors,
+            @Nullable SingleMemberInjector[] memberInjectors,
             ImmutableList<MembersInjector<? super T>> userMembersInjectors,
             ImmutableList<InjectionListener<? super T>> injectionListeners)
     {
@@ -105,7 +105,7 @@ class MembersInjectorImpl<T>
 
     public ImmutableList<SingleMemberInjector> getMemberInjectors()
     {
-        return memberInjectors == null ? ImmutableList.<SingleMemberInjector>of() : memberInjectors;
+        return memberInjectors == null ? ImmutableList.of() : ImmutableList.copyOf(memberInjectors);
     }
 
     @Override
@@ -189,13 +189,23 @@ class MembersInjectorImpl<T>
     protected void doInjectMembers(T t, InternalContext context, boolean toolableOnly)
             throws InternalProvisionException
     {
-        ImmutableList<SingleMemberInjector> localMembersInjectors = memberInjectors;
+        SingleMemberInjector[] localMembersInjectors = memberInjectors;
         if (localMembersInjectors != null) {
-            // optimization: use manual for/each to save allocating an iterator here
-            for (int i = 0, size = localMembersInjectors.size(); i < size; i++) {
-                SingleMemberInjector injector = localMembersInjectors.get(i);
-                if (!toolableOnly || injector.getInjectionPoint().isToolable()) {
-                    injector.inject(context, t);
+            if (!toolableOnly) {
+                if (localMembersInjectors.length == 1) {
+                    localMembersInjectors[0].inject(context, t);
+                }
+                else {
+                    for (SingleMemberInjector injector : localMembersInjectors) {
+                        injector.inject(context, t);
+                    }
+                }
+            }
+            else {
+                for (SingleMemberInjector injector : localMembersInjectors) {
+                    if (injector.getInjectionPoint().isToolable()) {
+                        injector.inject(context, t);
+                    }
                 }
             }
         }
@@ -236,15 +246,18 @@ class MembersInjectorImpl<T>
 
     public ImmutableSet<InjectionPoint> getInjectionPoints()
     {
-        ImmutableList<SingleMemberInjector> localMemberInjectors = memberInjectors;
+        SingleMemberInjector[] localMemberInjectors = memberInjectors;
         if (localMemberInjectors != null) {
-            ImmutableSet.Builder<InjectionPoint> builder = ImmutableSet.builder();
+            ImmutableSet.Builder<InjectionPoint> builder =
+                    ImmutableSet.builderWithExpectedSize(localMemberInjectors.length);
             for (SingleMemberInjector memberInjector : localMemberInjectors) {
                 builder.add(memberInjector.getInjectionPoint());
             }
             return builder.build();
         }
-        return ImmutableSet.of();
+        else {
+            return ImmutableSet.of();
+        }
     }
 
     /**
@@ -273,7 +286,7 @@ class MembersInjectorImpl<T>
         private MethodHandleMembersInjectorImpl(
                 InjectorImpl injector,
                 TypeLiteral<T> typeLiteral,
-                ImmutableList<SingleMemberInjector> memberInjectors,
+                @Nullable SingleMemberInjector[] memberInjectors,
                 ImmutableList<MembersInjector<? super T>> userMembersInjectors,
                 ImmutableList<InjectionListener<? super T>> injectionListeners)
         {
@@ -346,6 +359,9 @@ class MembersInjectorImpl<T>
         protected void notifyListeners(T instance)
                 throws InternalProvisionException
         {
+            if (injectionListeners == null) {
+                return;
+            }
             try {
                 getNotifyListenersHandle().invokeExact((Object) instance);
             }

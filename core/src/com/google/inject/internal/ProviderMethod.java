@@ -31,6 +31,7 @@ import com.google.inject.spi.ProviderInstanceBinding;
 import com.google.inject.spi.ProviderWithExtensionVisitor;
 import com.google.inject.spi.ProvidesMethodBinding;
 import com.google.inject.spi.ProvidesMethodTargetVisitor;
+import org.jspecify.annotations.Nullable;
 
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
@@ -89,7 +90,15 @@ public abstract class ProviderMethod<T>
 
     private final Key<T> key;
     private final Class<? extends Annotation> scopeAnnotation;
-    private final ImmutableSet<Dependency<?>> dependencies;
+
+    /**
+     * Dependencies before {@link #initialize(InjectorImpl, Errors)} succeeds; cleared afterward so we
+     * do not permanently retain the {@link ImmutableSet} (and any cached {@code asList()} view), and
+     * lazily reconstructed from {@link #parameterInjectors} if {@link #getDependencies()} is called.
+     * Volatile to safely publish {@link #parameterInjectors} before clearing to {@code null}.
+     */
+    @Nullable
+    private volatile ImmutableSet<Dependency<?>> dependencies;
     private final boolean exposed;
     private final Annotation annotation;
     private int circularFactoryId;
@@ -174,8 +183,12 @@ public abstract class ProviderMethod<T>
     void initialize(InjectorImpl injector, Errors errors)
             throws ErrorsException
     {
-        parameterInjectors = injector.getParametersInjectors(dependencies.asList(), errors);
+        parameterInjectors = injector.getParametersInjectors(dependencies, errors);
         circularFactoryId = injector.circularFactoryIdFactory.next();
+        // Clear only after getParametersInjectors succeeds without throwing ErrorsException so failed
+        // injector creation and pre-initialization SPI callers still observe the original dependencies.
+        // This volatile write also publishes parameterInjectors to concurrent getDependencies() calls.
+        dependencies = null;
     }
 
     @Override
@@ -267,7 +280,26 @@ public abstract class ProviderMethod<T>
     @Override
     public Set<Dependency<?>> getDependencies()
     {
-        return dependencies;
+        ImmutableSet<Dependency<?>> deps = dependencies;
+        if (deps != null) {
+            return deps;
+        }
+        else {
+            // Volatile read of dependencies == null above synchronizes-with the write in initialize(),
+            // guaranteeing visibility of parameterInjectors and each SingleParameterInjector.
+            SingleParameterInjector<?>[] injectors = parameterInjectors;
+            if (injectors == null || injectors.length == 0) {
+                return ImmutableSet.of();
+            }
+            else {
+                ImmutableSet.Builder<Dependency<?>> builder =
+                        ImmutableSet.builderWithExpectedSize(injectors.length);
+                for (SingleParameterInjector<?> injector : injectors) {
+                    builder.add(injector.getDependency());
+                }
+                return builder.build();
+            }
+        }
     }
 
     @Override
