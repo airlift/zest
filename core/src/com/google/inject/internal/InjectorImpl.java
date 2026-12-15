@@ -184,9 +184,20 @@ final class InjectorImpl
     @Override
     public <T> BindingImpl<T> getBinding(Key<T> key)
     {
-        Errors errors = new Errors(requireNonNull(key, "key"));
+        requireNonNull(key, "key");
+        // Fast path: explicit and already-published JIT bindings need neither Errors allocation nor
+        // synchronization on jitBindingData.lock().
+        BindingImpl<T> explicit = bindingData.getExplicitBinding(key);
+        if (explicit != null) {
+            return explicit;
+        }
+        BindingImpl<T> publishedJit = findPublishedJitBinding(key);
+        if (publishedJit != null) {
+            return publishedJit;
+        }
+        Errors errors = new Errors(key);
         try {
-            var result = getBindingOrThrow(key, errors, JitLimitation.EXISTING_JIT);
+            var result = getJustInTimeBindingLocked(key, errors, JitLimitation.EXISTING_JIT);
             errors.throwConfigurationExceptionIfErrorsExist();
             return result;
         }
@@ -205,6 +216,11 @@ final class InjectorImpl
         var explicitBinding = bindingData.getExplicitBinding(requireNonNull(key, "key"));
         if (explicitBinding != null) {
             return explicitBinding;
+        }
+        // Check already-published JIT bindings lock-free before acquiring the hierarchy JIT lock.
+        var publishedJit = findPublishedJitBinding(key);
+        if (publishedJit != null) {
+            return publishedJit;
         }
         synchronized (jitBindingData.lock()) {
             // See if any jit bindings have been created for this key.
@@ -291,6 +307,37 @@ final class InjectorImpl
     }
 
     /**
+     * Walks this injector and its ancestors to find an already-published JIT binding for {@code key}
+     * without acquiring {@link InjectorJitBindingData#lock()}.
+     */
+    @Nullable
+    private <T> BindingImpl<T> findPublishedJitBinding(Key<T> key)
+    {
+        for (InjectorImpl injector = this; injector != null; injector = injector.parent) {
+            BindingImpl<T> jitBinding = injector.jitBindingData.getPublishedJitBinding(key);
+            if (jitBinding != null) {
+                return jitBinding;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns {@code true} if an already-existing JIT {@code binding} for {@code key} must be
+     * rejected under {@code options.jitDisabled} and {@code jitType}.
+     */
+    private boolean isJitDisallowedForExistingBinding(
+            Key<?> key,
+            BindingImpl<?> binding,
+            JitLimitation jitType)
+    {
+        return options.jitDisabled
+                && jitType == JitLimitation.NO_JIT
+                && !(isProvider(key) || isTypeLiteral(key) || isMembersInjector(key))
+                && !(binding instanceof ConvertedConstantBindingImpl);
+    }
+
+    /**
      * Returns a just-in-time binding for {@code key}, creating it if necessary.
      *
      * @throws ErrorsException if the binding could not be created.
@@ -298,7 +345,29 @@ final class InjectorImpl
     private <T> BindingImpl<T> getJustInTimeBinding(Key<T> key, Errors errors, JitLimitation jitType)
             throws ErrorsException
     {
-        boolean jitOverride = isProvider(key) || isTypeLiteral(key) || isMembersInjector(key);
+        // Lock-free fast path for already-published JIT bindings; mirrors the synchronized check below.
+        BindingImpl<T> published = findPublishedJitBinding(key);
+        if (published != null) {
+            if (isJitDisallowedForExistingBinding(key, published, jitType)) {
+                throw errors.jitDisabled(key).toException();
+            }
+            else {
+                return published;
+            }
+        }
+        return getJustInTimeBindingLocked(key, errors, jitType);
+    }
+
+    /**
+     * Slow path for {@link #getJustInTimeBinding} under {@link InjectorJitBindingData#lock()} after
+     * the caller has already checked explicit and lock-free published JIT bindings.
+     */
+    private <T> BindingImpl<T> getJustInTimeBindingLocked(
+            Key<T> key,
+            Errors errors,
+            JitLimitation jitType)
+            throws ErrorsException
+    {
         synchronized (jitBindingData.lock()) {
             // first try to find a JIT binding that we've already created
             for (InjectorImpl injector = this; injector != null; injector = injector.parent) {
@@ -307,10 +376,7 @@ final class InjectorImpl
                 if (binding != null) {
                     // If we found a JIT binding and we don't allow them,
                     // fail.  (But allow bindings created through TypeConverters.)
-                    if (options.jitDisabled
-                            && jitType == JitLimitation.NO_JIT
-                            && !jitOverride
-                            && !(binding instanceof ConvertedConstantBindingImpl)) {
+                    if (isJitDisallowedForExistingBinding(key, binding, jitType)) {
                         throw errors.jitDisabled(key).toException();
                     }
                     else {
@@ -336,7 +402,15 @@ final class InjectorImpl
             if (jitBindingData.isFailedJitBinding(key) && errors.hasErrors()) {
                 throw errors.toException();
             }
-            return createJustInTimeBindingRecursive(key, errors, options.jitDisabled, jitType);
+            // Stage newly created bindings until top-level recursive initialization and any rollback
+            // complete, so concurrent lock-free readers never observe partially initialized bindings.
+            jitBindingData.beginJitCreation();
+            try {
+                return createJustInTimeBindingRecursive(key, errors, options.jitDisabled, jitType);
+            }
+            finally {
+                jitBindingData.endJitCreation();
+            }
         } // end synchronized(jitBindingData.lock())
     }
 
@@ -1314,13 +1388,22 @@ final class InjectorImpl
     @Override
     public <T> Provider<T> getProvider(final Key<T> key)
     {
-        BindingImpl<T> explicitBinding = bindingData.getExplicitBinding(requireNonNull(key, "key"));
+        requireNonNull(key, "key");
+        // Fast path: explicit and allowed published JIT bindings avoid Errors allocation and locking.
+        BindingImpl<T> explicitBinding = bindingData.getExplicitBinding(key);
         if (explicitBinding != null) {
             return explicitBinding.getProvider();
         }
+        BindingImpl<T> publishedJit = findPublishedJitBinding(key);
+        if (publishedJit != null
+                && !isJitDisallowedForExistingBinding(key, publishedJit, JitLimitation.NO_JIT)) {
+            return publishedJit.getProvider();
+        }
         Errors errors = new Errors(key);
         try {
-            Provider<T> result = getJustInTimeBinding(key, errors, JitLimitation.NO_JIT).getProvider();
+            // Access off the BindingImpl to leverage the cached provider.
+            Provider<T> result =
+                    getJustInTimeBindingLocked(key, errors, JitLimitation.NO_JIT).getProvider();
             errors.throwIfNewErrors(0);
             return result;
         }

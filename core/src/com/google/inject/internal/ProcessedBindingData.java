@@ -54,14 +54,14 @@ class ProcessedBindingData
             InjectorBindingData bindingData,
             Object source)
     {
-        InjectorJitBindingData ancestor = jitBindingData.parentJitData().orElse(null);
+        InjectorJitBindingData ancestor = jitBindingData.parentJitData();
         while (ancestor != null) {
             if (ancestor.isCreationComplete()) {
                 deferredParentBans.add(new DeferredParentBan(ancestor, key, bindingData, source));
                 return;
             }
             ancestor.banKeyLocally(key, bindingData, source);
-            ancestor = ancestor.parentJitData().orElse(null);
+            ancestor = ancestor.parentJitData();
         }
     }
 
@@ -76,7 +76,7 @@ class ProcessedBindingData
         for (DeferredParentBan ban : deferredParentBans) {
             for (InjectorJitBindingData ancestor = ban.jitBindingData;
                     ancestor != null;
-                    ancestor = ancestor.parentJitData().orElse(null)) {
+                    ancestor = ancestor.parentJitData()) {
                 if (ancestor.getJitBinding(ban.key) != null) {
                     errors.jitBindingAlreadySet(ban.key);
                     break;
