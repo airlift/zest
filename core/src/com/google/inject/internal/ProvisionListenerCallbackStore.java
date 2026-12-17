@@ -17,106 +17,133 @@
 package com.google.inject.internal;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import com.google.inject.Binding;
 import com.google.inject.Injector;
 import com.google.inject.Key;
 import com.google.inject.Stage;
 import com.google.inject.spi.ProvisionListener;
 import com.google.inject.spi.ProvisionListenerBinding;
+import org.jspecify.annotations.Nullable;
 
-import java.util.ArrayList;
+import java.lang.reflect.Type;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
 import java.util.logging.Logger;
 
 /**
- * {@link ProvisionListenerStackCallback} for each key.
+ * Resolves {@link ProvisionListenerStackCallback} instances for bindings.
+ *
+ * <p>Callbacks are created on demand rather than cached in this store because each binding queries
+ * the store once during initialization and retains its own callback. Avoiding a per-binding cache
+ * eliminates cache overhead and prevents retaining pre-processed {@link Binding} instances.
+ *
+ * <p>Thread-safe: all state is initialized in the constructor and stored in {@code final} fields,
+ * and pre-deduplicated listener arrays are never mutated after construction (safe publication per
+ * JLS §17.5).
  */
 final class ProvisionListenerCallbackStore
 {
-    // TODO(sameb): Consider exposing this in the API somehow?  Maybe?
-    // Lots of code often want to skip over the internal stuffs.
-    private static final ImmutableSet<Key<?>> INTERNAL_BINDINGS =
-            ImmutableSet.of(Key.get(Injector.class), Key.get(Stage.class), Key.get(Logger.class));
+    private static final ProvisionListener[][] EMPTY_LISTENER_ARRAYS = new ProvisionListener[0][];
+    private static final ProvisionListener[] EMPTY_LISTENERS = new ProvisionListener[0];
 
     private final ImmutableList<ProvisionListenerBinding> listenerBindings;
 
     /**
-     * Plain map instead of a LoadingCache: this store is per injector and get() runs once per
-     * binding during injector creation, so during creation every lookup is a cold miss and the
-     * LoadingCache machinery (entry future, load stopwatch, key wrapper) was pure overhead. A racy
-     * duplicate compute is harmless - callbacks are stateless wrappers over the same listeners.
+     * Pre-deduplicated listener arrays aligned by index with {@link #listenerBindings}.
+     *
+     * <p>Each non-empty entry is never mutated after construction and is shared directly across
+     * {@link ProvisionListenerStackCallback} instances whenever only a single {@link
+     * ProvisionListenerBinding} matches a binding.
      */
-    private final ConcurrentHashMap<Key<?>, ProvisionListenerStackCallback<?>> cache =
-            new ConcurrentHashMap<>();
+    private final ProvisionListener[][] deduplicatedListeners;
 
+    /**
+     * Constructs a store from the injector's registered {@link ProvisionListenerBinding}s.
+     */
     ProvisionListenerCallbackStore(List<ProvisionListenerBinding> listenerBindings)
     {
-        this.listenerBindings = ImmutableList.copyOf(listenerBindings);
+        if (listenerBindings.isEmpty()) {
+            this.listenerBindings = ImmutableList.of();
+            this.deduplicatedListeners = EMPTY_LISTENER_ARRAYS;
+        }
+        else {
+            this.listenerBindings = ImmutableList.copyOf(listenerBindings);
+            this.deduplicatedListeners = new ProvisionListener[this.listenerBindings.size()][];
+            for (int i = 0; i < this.listenerBindings.size(); i++) {
+                List<ProvisionListener> listeners = this.listenerBindings.get(i).getListeners();
+                if (listeners.isEmpty()) {
+                    this.deduplicatedListeners[i] = EMPTY_LISTENERS;
+                }
+                else if (listeners.size() == 1) {
+                    this.deduplicatedListeners[i] = new ProvisionListener[] {listeners.getFirst()};
+                }
+                else {
+                    Set<ProvisionListener> deduplicated = new LinkedHashSet<>(listeners);
+                    this.deduplicatedListeners[i] = deduplicated.toArray(EMPTY_LISTENERS);
+                }
+            }
+        }
     }
 
     /**
-     * Returns a new {@link ProvisionListenerStackCallback} for the key or {@code null} if there are
-     * no listeners
+     * Returns a {@link ProvisionListenerStackCallback} for {@code binding}, or {@code null} if no
+     * listeners apply (including for internal Guice framework bindings).
      */
+    @Nullable
     public <T> ProvisionListenerStackCallback<T> get(Binding<T> binding)
     {
-        // With no listeners bound, every callback would be the empty one; skip the cache entirely.
         if (listenerBindings.isEmpty()) {
             return null;
         }
-        // Never notify any listeners for internal bindings.
-        if (!INTERNAL_BINDINGS.contains(binding.getKey())) {
-            ProvisionListenerStackCallback<?> callback = cache.get(binding.getKey());
-            if (callback == null) {
-                callback = create(binding);
-                ProvisionListenerStackCallback<?> race = cache.putIfAbsent(binding.getKey(), callback);
-                if (race != null) {
-                    callback = race;
+        // Never notify any listeners for internal bindings (Injector, Stage, Logger). Checking the
+        // exact Type directly avoids static Key initialization and ImmutableSet lookup overhead.
+        Key<T> key = binding.getKey();
+        if (key.getAnnotationType() == null) {
+            Type type = key.getTypeLiteral().getType();
+            if (type == Injector.class || type == Stage.class || type == Logger.class) {
+                return null;
+            }
+        }
+        ProvisionListener[] matched = null;
+        Set<ProvisionListener> merged = null;
+        for (int i = 0, size = listenerBindings.size(); i < size; i++) {
+            ProvisionListenerBinding provisionBinding = listenerBindings.get(i);
+            if (provisionBinding.getBindingMatcher().matches(binding)) {
+                ProvisionListener[] bindingListeners = deduplicatedListeners[i];
+                if (bindingListeners.length > 0) {
+                    if (matched == null) {
+                        matched = bindingListeners;
+                    }
+                    else {
+                        if (merged == null) {
+                            merged = LinkedHashSet.newLinkedHashSet(matched.length + bindingListeners.length);
+                            Collections.addAll(merged, matched);
+                        }
+                        Collections.addAll(merged, bindingListeners);
+                    }
                 }
             }
-            @SuppressWarnings("unchecked")
-            // the ProvisionListenerStackCallback type always agrees with the passed type
-            ProvisionListenerStackCallback<T> typed = (ProvisionListenerStackCallback<T>) callback;
-            return typed.hasListeners() ? typed : null;
         }
-        return null;
+        if (matched == null) {
+            return null;
+        }
+        else if (merged == null) {
+            return ProvisionListenerStackCallback.fromDeduplicated(binding, matched);
+        }
+        else {
+            return ProvisionListenerStackCallback.fromDeduplicated(
+                    binding, merged.toArray(EMPTY_LISTENERS));
+        }
     }
 
     /**
-     * Purges a key from the cache. Use this only if the type is not actually valid for binding and
-     * needs to be purged. (See issue 319 and
-     * ImplicitBindingTest#testCircularJitBindingsLeaveNoResidue and
-     * #testInstancesRequestingProvidersForThemselvesWithChildInjectors for examples of when this is
-     * necessary.)
-     *
-     * <p>Returns true if the type was stored in the cache, false otherwise.
+     * No-op retained for callers cleaning up failed JIT bindings: callbacks are not cached in this
+     * store because each binding caches its own callback upon initialization.
      */
     boolean remove(Binding<?> type)
     {
-        return cache.remove(type.getKey()) != null;
-    }
-
-    /**
-     * Creates a new {@link ProvisionListenerStackCallback} with the correct listeners for the key.
-     */
-    private <T> ProvisionListenerStackCallback<T> create(Binding<T> binding)
-    {
-        List<ProvisionListener> listeners = null;
-        for (ProvisionListenerBinding provisionBinding : listenerBindings) {
-            if (provisionBinding.getBindingMatcher().matches(binding)) {
-                if (listeners == null) {
-                    listeners = new ArrayList<>();
-                }
-                listeners.addAll(provisionBinding.getListeners());
-            }
-        }
-        if (listeners == null || listeners.isEmpty()) {
-            // Optimization: don't bother constructing the callback if there are
-            // no listeners.
-            return ProvisionListenerStackCallback.emptyListener();
-        }
-        return new ProvisionListenerStackCallback<T>(binding, listeners);
+        return false;
     }
 }
