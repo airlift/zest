@@ -429,5 +429,31 @@ public class KeyTest
         awaitClear(runnerRef); // also make sure anonymous keys & typeliterals don't hold for JITs
     }
 
+    @Test
+    public void testToStringDoesNotPinString_unannotated()
+    {
+        assertToStringDoesNotPin(
+                new Key<List<String>>() {},
+                "Key[type=java.util.List<java.lang.String>, annotation=[none]]");
+    }
+
+    @Test
+    public void testToStringDoesNotPinString_annotated()
+    {
+        assertToStringDoesNotPin(
+                Key.get(String.class, Names.named("pinned-check")),
+                "Key[type=java.lang.String, annotation=" + Names.named("pinned-check") + "]");
+    }
+
+    private static void assertToStringDoesNotPin(Key<?> key, String expected)
+    {
+        String first = key.toString();
+        assertEquals(first, key.toString());
+        WeakReference<String> strRef = new WeakReference<>(first);
+        first = null;
+        awaitClear(strRef);
+        assertEquals(expected, key.toString());
+    }
+
     static class Typed<T> {}
 }
