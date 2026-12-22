@@ -351,7 +351,7 @@ class InternalFactoryToScopedProviderAdapter<T>
      * the hot {@link #get()} path to a single {@code provider.get()} call while attaching source and
      * delegation hop sources only if a {@link RuntimeException} is thrown.
      */
-    private static final class ScopedDirectProvider<T>
+    static final class ScopedDirectProvider<T>
             extends AbstractScopedDirectProvider<T, T>
     {
         ScopedDirectProvider(
