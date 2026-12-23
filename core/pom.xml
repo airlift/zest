@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.airlift</groupId>
         <artifactId>zest-parent</artifactId>
-        <version>15</version>
+        <version>16-SNAPSHOT</version>
     </parent>
 
     <artifactId>zest</artifactId>
