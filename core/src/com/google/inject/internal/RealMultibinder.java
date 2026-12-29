@@ -189,7 +189,7 @@ public final class RealMultibinder<T>
         {
             // While Multibinders only depend on bindings created in modules so we could theoretically
             // initialize eagerly, they also depend on
-            // 1. findBindingsByType returning results
+            // 1. indexed explicit bindings returning results
             // 2. being able to call BindingImpl.acceptTargetVisitor
             // neither of those is available during eager initialization, so we use DELAYED
             super(InitializationTiming.DELAYED);
@@ -758,23 +758,19 @@ public final class RealMultibinder<T>
             Set<Indexer.IndexedBinding> index = new HashSet<>();
             Indexer indexer = new Indexer(injector);
             List<Dependency<?>> dependencies = new ArrayList<>();
-            for (Binding<?> entry : injector.findBindingsByType(elementType)) {
-                if (keyMatches(entry.getKey())) {
-                    @SuppressWarnings("unchecked") // protected by findBindingsByType()
-                    Binding<T> binding = (Binding<T>) entry;
-                    if (index.add(binding.acceptTargetVisitor(indexer))) {
-                        // TODO(lukes): most of these are linked bindings since user bindings are linked to
-                        // a user binding through the @Element annotation.  Since this is an implementation
-                        // detail we could 'dereference' the @Element if it is a LinkedBinding and avoid
-                        // provisioning through the FactoryProxy at runtime.
-                        // Ditto for OptionalBinder/MapBinder
-                        bindings.add(binding);
-                        Key<T> key = binding.getKey();
-                        // TODO(lukes): we should mark this as a non-nullable dependency since we don't accept
-                        // null.
-                        // Add a dependency on Key<T>
-                        dependencies.add(Dependency.get(key));
-                    }
+            for (Binding<T> binding : findElementBindings(injector)) {
+                if (index.add(binding.acceptTargetVisitor(indexer))) {
+                    // TODO(lukes): most of these are linked bindings since user bindings are linked to
+                    // a user binding through the @Element annotation.  Since this is an implementation
+                    // detail we could 'dereference' the @Element if it is a LinkedBinding and avoid
+                    // provisioning through the FactoryProxy at runtime.
+                    // Ditto for OptionalBinder/MapBinder
+                    bindings.add(binding);
+                    Key<T> key = binding.getKey();
+                    // TODO(lukes): we should mark this as a non-nullable dependency since we don't accept
+                    // null.
+                    // Add a dependency on Key<T>
+                    dependencies.add(Dependency.get(key));
                 }
             }
 
@@ -931,14 +927,17 @@ public final class RealMultibinder<T>
             }
         }
 
+        @SuppressWarnings("unchecked") // safe because the index groups bindings by key TypeLiteral
+        ImmutableList<Binding<T>> findElementBindings(InjectorImpl injector)
+        {
+            return (ImmutableList<Binding<T>>)
+                    (ImmutableList<?>)
+                            injector.getBindingData().getMultibinderBindings(elementType, getSetName());
+        }
+
         private boolean keyMatches(Key<?> key)
         {
-            // Annotation checks first: candidates from the initialize scan already share the
-            // element type (findBindingsByType filtered by it), so the TypeLiteral comparison -
-            // a deep walk for parameterized types like MapBinder's entry type - discriminates
-            // nothing there and only needs to run for full matches. Several binders with the same
-            // element type each scan all of that type's bindings, so the per-candidate filter is
-            // what keeps that scan cheap.
+            // Annotation checks first to avoid deep TypeLiteral comparisons for non-matching elements.
             return key.getAnnotation() instanceof Element element
                     && element.setName().equals(getSetName())
                     && element.type() == MULTIBINDER
