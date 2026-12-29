@@ -509,53 +509,51 @@ public final class RealMapBinder<K, V>
 
             // We get all of the Bindings that were put into the entry-set Multibinder.
             for (Binding<Map.Entry<K, Provider<V>>> binding :
-                    injector.findBindingsByType(entrySetSelection.getElementTypeLiteral())) {
-                if (entrySetSelection.containsElement(binding)) {
-                    // Protected by findBindingByType() and the fact that all providers are added by us
-                    // in addBinding(). It would theoretically be possible for someone to directly
-                    // add their own binding to the entrySetBinder, but they shouldn't do that.
-                    @SuppressWarnings({"unchecked", "rawtypes"})
-                    ProviderInstanceBinding<ProviderMapEntry<K, V>> entryBinding =
-                            (ProviderInstanceBinding) binding;
+                    entrySetSelection.findElementBindings(injector)) {
+                // Protected by findElementBindings() and the fact that all providers are added by us
+                // in addBinding(). It would theoretically be possible for someone to directly
+                // add their own binding to the entrySetBinder, but they shouldn't do that.
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                ProviderInstanceBinding<ProviderMapEntry<K, V>> entryBinding =
+                        (ProviderInstanceBinding) binding;
 
-                    // We added all these bindings initially, so we know they are ProviderMapEntrys
-                    @SuppressWarnings({"unchecked", "rawtypes"})
-                    ProviderMapEntry<K, V> entry = (ProviderMapEntry) entryBinding.getUserSuppliedProvider();
-                    K key = entry.getKey();
+                // We added all these bindings initially, so we know they are ProviderMapEntrys
+                @SuppressWarnings({"unchecked", "rawtypes"})
+                ProviderMapEntry<K, V> entry = (ProviderMapEntry) entryBinding.getUserSuppliedProvider();
+                K key = entry.getKey();
 
-                    Key<V> valueKey = entry.getValueKey();
-                    Binding<V> valueBinding = injector.getExistingBinding(valueKey);
+                Key<V> valueKey = entry.getValueKey();
+                Binding<V> valueBinding = injector.getExistingBinding(valueKey);
 
-                    // Use the indexer to de-dupe user bindings. This is needed because of the
-                    // uniqueId in RealElement. The uniqueId intentionally circumvents the regular
-                    // Guice deduplication, so we need to re-implement our own here, ignoring
-                    // uniqueId.
-                    if (index.put(key, valueBinding.acceptTargetVisitor(indexer))) {
-                        entriesBuilder.add(Map.entry(key, valueBinding));
+                // Use the indexer to de-dupe user bindings. This is needed because of the
+                // uniqueId in RealElement. The uniqueId intentionally circumvents the regular
+                // Guice deduplication, so we need to re-implement our own here, ignoring
+                // uniqueId.
+                if (index.put(key, valueBinding.acceptTargetVisitor(indexer))) {
+                    entriesBuilder.add(Map.entry(key, valueBinding));
 
-                        Binding<V> previous = bindingMapMutable.put(key, valueBinding);
-                        // Check if this is a duplicate binding
-                        if (previous != null && !permitsDuplicates) {
-                            if (duplicates == null) {
-                                // This is linked for both keys and values to maintain order
-                                duplicates = LinkedHashMultimap.create();
-                            }
-
-                            // We add both the previous and the current value to the duplicates map.
-                            // This is because if there are three duplicates, we will only execute this code
-                            // for the second and third, but we want all three values to display a helpful
-                            // error message. We rely on the multimap to dedupe repeated values.
-                            duplicates.put(key, previous);
-                            duplicates.put(key, valueBinding);
+                    Binding<V> previous = bindingMapMutable.put(key, valueBinding);
+                    // Check if this is a duplicate binding
+                    if (previous != null && !permitsDuplicates) {
+                        if (duplicates == null) {
+                            // This is linked for both keys and values to maintain order
+                            duplicates = LinkedHashMultimap.create();
                         }
 
-                        // Don't do extra work unless we need to
-                        if (permitsDuplicates) {
-                            // Add the binding, creating a set builder if it's the first time we've seen it
-                            bindingMultimapMutable
-                                    .computeIfAbsent(key, _ -> ImmutableSet.builder())
-                                    .add(valueBinding);
-                        }
+                        // We add both the previous and the current value to the duplicates map.
+                        // This is because if there are three duplicates, we will only execute this code
+                        // for the second and third, but we want all three values to display a helpful
+                        // error message. We rely on the multimap to dedupe repeated values.
+                        duplicates.put(key, previous);
+                        duplicates.put(key, valueBinding);
+                    }
+
+                    // Don't do extra work unless we need to
+                    if (permitsDuplicates) {
+                        // Add the binding, creating a set builder if it's the first time we've seen it
+                        bindingMultimapMutable
+                                .computeIfAbsent(key, _ -> ImmutableSet.builder())
+                                .add(valueBinding);
                     }
                 }
             }
@@ -1760,7 +1758,7 @@ public final class RealMapBinder<K, V>
         {
             // While MapBinders only depend on bindings created in modules so we could theoretically
             // initialize eagerly, they also depend on
-            // 1. findBindingsByType returning results
+            // 1. indexed explicit bindings returning results
             // 2. being able to call BindingImpl.acceptTargetVisitor
             // neither of those is available during eager initialization, so we use DELAYED
             super(InitializationTiming.DELAYED);
@@ -1849,7 +1847,7 @@ public final class RealMapBinder<K, V>
         {
             // While MapBinders only depend on bindings created in modules so we could theoretically
             // initialize eagerly, they also depend on
-            // 1. findBindingsByType returning results
+            // 1. indexed explicit bindings returning results
             // 2. being able to call BindingImpl.acceptTargetVisitor
             // neither of those is available during eager initialization, so we use DELAYED
             super(InitializationTiming.DELAYED);

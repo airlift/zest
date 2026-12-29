@@ -70,10 +70,17 @@ class InjectorBindingData
     private final List<ProvisionListenerBinding> provisionListenerBindings = new ArrayList<>();
     private final List<ModuleAnnotatedMethodScannerBinding> scannerBindings = new ArrayList<>();
     // The injector's explicit bindings, indexed by the binding's type. Built lazily on first use:
-    // only multibinders, the servlet pipelines, and the public findBindingsByType API consult it,
-    // and all of them run after the explicit-binding set is final, so most injectors never pay for
-    // indexing every binding. Benign race: concurrent first calls build identical immutable maps.
+    // only the servlet pipelines and the public findBindingsByType API consult it, and all of them
+    // run after the explicit-binding set is final, so most injectors never pay for indexing every
+    // binding. Benign race: concurrent first calls build identical immutable maps.
     private volatile ImmutableListMultimap<TypeLiteral<?>, Binding<?>> indexedExplicitBindings;
+    // Multibinder element bindings (@Element with type == MULTIBINDER), indexed by element type
+    // and setName. Built lazily on first use after the explicit-binding set is final so injectors
+    // without multibinders never pay for indexing them, and injectors with many named binders of
+    // the same element type initialize in O(N) total instead of O(M*N). Benign race: concurrent
+    // first calls build identical immutable maps.
+    private volatile ImmutableMap<TypeLiteral<?>, ImmutableListMultimap<String, Binding<?>>>
+    indexedMultibinderBindings;
 
     // Tracks whether any explicit constant String binding exists in this injector or its ancestors,
     // split by annotated vs unannotated so convertConstantStringBinding can short-circuit in O(1)
@@ -301,6 +308,47 @@ class InjectorBindingData
                             explicitBindingsMutable.values(), binding -> binding.getKey().getTypeLiteral());
             indexedExplicitBindings = index;
         }
+        return index;
+    }
+
+    public ImmutableList<Binding<?>> getMultibinderBindings(
+            TypeLiteral<?> elementType,
+            String setName)
+    {
+        ImmutableListMultimap<String, Binding<?>> bySetName =
+                getIndexedMultibinderBindings().get(elementType);
+        if (bySetName == null) {
+            return ImmutableList.of();
+        }
+        return bySetName.get(setName);
+    }
+
+    private ImmutableMap<TypeLiteral<?>, ImmutableListMultimap<String, Binding<?>>> getIndexedMultibinderBindings()
+    {
+        ImmutableMap<TypeLiteral<?>, ImmutableListMultimap<String, Binding<?>>> index =
+                indexedMultibinderBindings;
+        if (index != null) {
+            return index;
+        }
+        Map<TypeLiteral<?>, ImmutableListMultimap.Builder<String, Binding<?>>> byType =
+                new HashMap<>();
+        for (Binding<?> binding : getExplicitBindingsThisLevel().values()) {
+            Key<?> key = binding.getKey();
+            if (key.getAnnotation() instanceof Element element
+                    && element.type() == Element.Type.MULTIBINDER) {
+                byType
+                        .computeIfAbsent(key.getTypeLiteral(), _ -> ImmutableListMultimap.builder())
+                        .put(element.setName(), binding);
+            }
+        }
+        ImmutableMap.Builder<TypeLiteral<?>, ImmutableListMultimap<String, Binding<?>>> builder =
+                ImmutableMap.builderWithExpectedSize(byType.size());
+        for (Map.Entry<TypeLiteral<?>, ImmutableListMultimap.Builder<String, Binding<?>>> entry :
+                byType.entrySet()) {
+            builder.put(entry.getKey(), entry.getValue().build());
+        }
+        index = builder.buildOrThrow();
+        indexedMultibinderBindings = index;
         return index;
     }
 }
