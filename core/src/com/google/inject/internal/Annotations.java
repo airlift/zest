@@ -37,6 +37,7 @@ import java.lang.reflect.Proxy;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Objects;
 
 import static com.google.common.base.Preconditions.checkState;
 import static java.lang.annotation.RetentionPolicy.RUNTIME;
@@ -112,59 +113,73 @@ public class Annotations
         return annotationType.cast(GENERATED_ANNOTATIONS.get(annotationType));
     }
 
-    private static <T extends Annotation> T generateAnnotationImpl(final Class<T> annotationType)
+    private static <T extends Annotation> T generateAnnotationImpl(Class<T> annotationType)
     {
-        final Map<String, Object> members = resolveMembers(annotationType);
+        Method[] methods = annotationType.getDeclaredMethods();
+        Object[] values = new Object[methods.length];
+        ImmutableMap.Builder<String, Object> membersBuilder =
+                ImmutableMap.builderWithExpectedSize(methods.length);
+        for (int i = 0; i < methods.length; i++) {
+            Method method = methods[i];
+            method.trySetAccessible();
+            Object value = method.getDefaultValue();
+            values[i] = value;
+            membersBuilder.put(method.getName(), value);
+        }
+        Map<String, Object> members = membersBuilder.buildOrThrow();
+        Integer hashCode = annotationHashCode(methods, values);
+        String toString = annotationToString(annotationType, members);
         return annotationType.cast(
                 Proxy.newProxyInstance(
                         annotationType.getClassLoader(),
                         new Class<?>[] {annotationType},
-                        (_, method, args) -> {
-                            String name = method.getName();
-                            if (name.equals("annotationType")) {
-                                return annotationType;
-                            }
-                            else if (name.equals("toString")) {
-                                return annotationToString(annotationType, members);
-                            }
-                            else if (name.equals("hashCode")) {
-                                return annotationHashCode(annotationType, members);
-                            }
-                            else if (name.equals("equals")) {
-                                return annotationEquals(annotationType, members, args[0]);
-                            }
-                            else {
-                                return members.get(name);
-                            }
+                        (proxy, method, args) -> switch (method.getName()) {
+                            case "annotationType" -> annotationType;
+                            case "toString" -> toString;
+                            case "hashCode" -> hashCode;
+                            case "equals" -> annotationEquals(proxy, annotationType, methods, values, args[0]);
+                            default -> cloneIfArray(members.get(method.getName()));
                         }));
     }
 
-    private static ImmutableMap<String, Object> resolveMembers(
-            Class<? extends Annotation> annotationType)
+    private static Object cloneIfArray(Object value)
     {
-        ImmutableMap.Builder<String, Object> result = ImmutableMap.builder();
-        for (Method method : annotationType.getDeclaredMethods()) {
-            result.put(method.getName(), method.getDefaultValue());
+        if (value == null || !value.getClass().isArray()) {
+            return value;
         }
-        return result.buildOrThrow();
+        return switch (value) {
+            case Object[] array -> array.clone();
+            case boolean[] array -> array.clone();
+            case byte[] array -> array.clone();
+            case short[] array -> array.clone();
+            case char[] array -> array.clone();
+            case int[] array -> array.clone();
+            case long[] array -> array.clone();
+            case float[] array -> array.clone();
+            case double[] array -> array.clone();
+            default -> value;
+        };
     }
 
     /**
      * Implements {@link Annotation#equals}.
      */
     private static boolean annotationEquals(
+            Object self,
             Class<? extends Annotation> type,
-            Map<String, Object> members,
+            Method[] methods,
+            Object[] values,
             Object other)
             throws Exception
     {
+        if (self == other) {
+            return true;
+        }
         if (!type.isInstance(other)) {
             return false;
         }
-        for (Method method : type.getDeclaredMethods()) {
-            String name = method.getName();
-            if (!Arrays.deepEquals(
-                    new Object[] {method.invoke(other)}, new Object[] {members.get(name)})) {
+        for (int i = 0; i < methods.length; i++) {
+            if (!Objects.deepEquals(values[i], methods[i].invoke(other))) {
                 return false;
             }
         }
@@ -174,16 +189,12 @@ public class Annotations
     /**
      * Implements {@link Annotation#hashCode}.
      */
-    private static int annotationHashCode(
-            Class<? extends Annotation> type,
-            Map<String, Object> members)
-            throws Exception
+    private static int annotationHashCode(Method[] methods, Object[] values)
     {
         int result = 0;
-        for (Method method : type.getDeclaredMethods()) {
-            String name = method.getName();
-            Object value = members.get(name);
-            result += (127 * name.hashCode()) ^ (Arrays.deepHashCode(new Object[] {value}) - 31);
+        for (int i = 0; i < methods.length; i++) {
+            result += (127 * methods[i].getName().hashCode())
+                    ^ (Arrays.deepHashCode(new Object[] {values[i]}) - 31);
         }
         return result;
     }
@@ -196,7 +207,6 @@ public class Annotations
     private static String annotationToString(
             Class<? extends Annotation> type,
             Map<String, Object> members)
-            throws Exception
     {
         StringBuilder sb = new StringBuilder().append('@').append(type.getName()).append('(');
         JOINER.appendTo(
