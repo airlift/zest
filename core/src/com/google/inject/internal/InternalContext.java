@@ -100,8 +100,16 @@ public abstract class InternalContext
                 : new WithProxySupport(toClear);
     }
 
-    // enough space for 12 values before we need to resize the table
+    // Holds up to 11 values before expanding on the 12th insertion:
+    // expansion triggers when newSize + (newSize >> 1) > table.length (11 + 5 <= 16, 12 + 6 > 16).
     private static final int INITIAL_TABLE_SIZE = 16;
+
+    // Maximum table length retained in the thread-local context for reuse across top-level
+    // provisions. 128 holds up to 85 active entries (85 + 42 <= 128, 86 + 43 > 128) while bounding
+    // per-thread retention (~528 B without proxy support, ~1 KB with proxy support under compressed
+    // oops). Larger tables are discarded on close() to prevent unbounded retention from pathological
+    // graphs.
+    private static final int MAX_REUSABLE_TABLE_SIZE = 128;
 
     /**
      * Keeps track of the type that is currently being requested for injection.
@@ -165,8 +173,8 @@ public abstract class InternalContext
             // A clean context is left in the thread local for the next top-level provision: every
             // getInstance and factory call otherwise re-allocates the context and its tables. Only
             // contexts whose tables are empty (all constructions finished - an exception unwind can
-            // leave entries behind) and still at their initial size (bounding what a thread
-            // retains) are kept; anything else is discarded exactly as before.
+            // leave entries behind) and within MAX_REUSABLE_TABLE_SIZE (bounding what a thread
+            // retains) are kept; anything else is discarded.
             if (isReusable()) {
                 setDependency(null);
             }
@@ -320,7 +328,7 @@ public abstract class InternalContext
         @Override
         boolean isReusable()
         {
-            return isEmpty() && (table == null || table.length == INITIAL_TABLE_SIZE);
+            return isEmpty() && (table == null || table.length <= MAX_REUSABLE_TABLE_SIZE);
         }
 
         @Override
@@ -668,7 +676,7 @@ public abstract class InternalContext
         @Override
         boolean isReusable()
         {
-            return tableSize == 0 && (table == null || table.length == INITIAL_TABLE_SIZE);
+            return tableSize == 0 && (table == null || table.length <= MAX_REUSABLE_TABLE_SIZE);
         }
 
         @Override
