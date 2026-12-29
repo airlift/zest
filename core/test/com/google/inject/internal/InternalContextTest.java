@@ -303,6 +303,131 @@ public final class InternalContextTest
         assertThat(context.isReusable()).isTrue();
     }
 
+    @Test
+    public void testWithoutProxySupport_isReusableBoundedByMaxTableSize()
+            throws InternalProvisionException
+    {
+        Object[] slot = new Object[1];
+        InternalContext.WithoutProxySupport context = new InternalContext.WithoutProxySupport(slot);
+        slot[0] = context;
+        assertThat(context.isReusable()).isTrue();
+
+        // Depth 12 grows table from 16 to 32; must remain reusable once drained.
+        for (int i = 1; i <= 12; i++) {
+            context.tryStartConstruction(i, DEP);
+        }
+        assertThat(context.isReusable()).isFalse();
+        for (int i = 12; i >= 1; i--) {
+            context.finishConstruction(i, null);
+        }
+        assertThat(context.isReusable()).isTrue();
+
+        // Depth 85 fills table size 128 (85 + 42 = 127 <= 128); must remain reusable once drained.
+        for (int i = 1; i <= 85; i++) {
+            context.tryStartConstruction(i, DEP);
+        }
+        for (int i = 85; i >= 1; i--) {
+            context.finishConstruction(i, null);
+        }
+        assertThat(context.isReusable()).isTrue();
+        context.setDependency(DEP);
+        context.close();
+        assertThat(slot[0]).isSameInstanceAs(context);
+        assertThat(context.getDependency()).isNull();
+
+        // Re-enter and grow past MAX_REUSABLE_TABLE_SIZE (86th entry expands 128 -> 256).
+        context.enter();
+        for (int i = 1; i <= 86; i++) {
+            context.tryStartConstruction(i, DEP);
+        }
+        for (int i = 86; i >= 1; i--) {
+            context.finishConstruction(i, null);
+        }
+        assertThat(context.isReusable()).isFalse();
+        context.close();
+        assertThat(slot[0]).isNull();
+    }
+
+    @Test
+    public void testWithProxySupport_isReusableBoundedByMaxTableSize()
+            throws InternalProvisionException
+    {
+        Object[] slot = new Object[1];
+        InternalContext.WithProxySupport context = new InternalContext.WithProxySupport(slot);
+        slot[0] = context;
+        assertThat(context.isReusable()).isTrue();
+
+        // Depth 12 grows table from 16 to 32; include a circular proxy to ensure delegates are cleared.
+        assertThat(context.tryStartConstruction(1, PROXYABLE_DEP)).isNull();
+        for (int i = 2; i <= 12; i++) {
+            assertThat(context.tryStartConstruction(i, DEP)).isNull();
+        }
+        Runnable proxy = context.tryStartConstruction(1, PROXYABLE_DEP);
+        assertThat(CircularProxies.isCircularProxy(proxy)).isTrue();
+        assertThat(context.isReusable()).isFalse();
+        for (int i = 12; i >= 1; i--) {
+            context.finishConstruction(i, i == 1 ? (Runnable) () -> {} : "value");
+        }
+        assertThat(context.isReusable()).isTrue();
+
+        // Depth 85 fills table size 128 (85 + 42 = 127 <= 128); must remain reusable once drained.
+        for (int i = 1; i <= 85; i++) {
+            context.tryStartConstruction(i, DEP);
+        }
+        for (int i = 85; i >= 1; i--) {
+            context.finishConstruction(i, "value");
+        }
+        assertThat(context.isReusable()).isTrue();
+        context.setDependency(DEP);
+        context.close();
+        assertThat(slot[0]).isSameInstanceAs(context);
+        assertThat(context.getDependency()).isNull();
+
+        // Re-enter and grow past MAX_REUSABLE_TABLE_SIZE (86th entry expands 128 -> 256).
+        context.enter();
+        for (int i = 1; i <= 86; i++) {
+            context.tryStartConstruction(i, DEP);
+        }
+        for (int i = 86; i >= 1; i--) {
+            context.finishConstruction(i, "value");
+        }
+        assertThat(context.isReusable()).isFalse();
+        context.close();
+        assertThat(slot[0]).isNull();
+    }
+
+    @Test
+    public void testIsReusable_falseWhenEntriesRemain()
+            throws InternalProvisionException
+    {
+        Object[] withoutSlot = new Object[1];
+        InternalContext.WithoutProxySupport without = new InternalContext.WithoutProxySupport(withoutSlot);
+        withoutSlot[0] = without;
+        for (int i = 1; i <= 15; i++) {
+            without.tryStartConstruction(i, DEP);
+        }
+        // Simulate leaving one entry behind on unwind.
+        for (int i = 15; i >= 2; i--) {
+            without.finishConstruction(i, null);
+        }
+        assertThat(without.isReusable()).isFalse();
+        without.close();
+        assertThat(withoutSlot[0]).isNull();
+
+        Object[] withSlot = new Object[1];
+        InternalContext.WithProxySupport with = new InternalContext.WithProxySupport(withSlot);
+        withSlot[0] = with;
+        for (int i = 1; i <= 15; i++) {
+            with.tryStartConstruction(i, DEP);
+        }
+        for (int i = 15; i >= 2; i--) {
+            with.finishConstruction(i, "value");
+        }
+        assertThat(with.isReusable()).isFalse();
+        with.close();
+        assertThat(withSlot[0]).isNull();
+    }
+
     private static int[] shuffleArray(int[] arr, Random rnd)
     {
         for (int i = arr.length - 1; i > 0; i--) {
