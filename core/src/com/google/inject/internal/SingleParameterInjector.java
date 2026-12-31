@@ -76,10 +76,10 @@ final class SingleParameterInjector<T>
     @Keep
     private Object cachedValueOrHandle;
 
-    SingleParameterInjector(Dependency<T> dependency, BindingImpl<? extends T> binding)
+    SingleParameterInjector(Dependency<T> dependency, InternalFactory<? extends T> factory)
     {
         this.dependency = dependency;
-        this.factory = binding.getInternalFactory();
+        this.factory = factory;
     }
 
     /**
